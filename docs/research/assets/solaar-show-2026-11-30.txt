@@ -1,0 +1,269 @@
+solaar version 1.1.19-1
+
+Récepteur Lightspeed
+  Device path  : /dev/hidraw13
+  USB id       : 046d:C53A
+  Serial       : ADB8900B
+  C Pending    : fe
+    0          : 40.03.B0014
+    1          : 02.09
+    3          : AA.CA
+  Has 2 paired device(s) out of a maximum of 1.
+  Notifications: software present, wireless (0x000900)
+  Device activity counters: (empty)
+
+  1: G502 X PLUS
+     Device path  : /dev/hidraw18
+     WPID         : 4099
+     Codename     : G502 X PLUS
+     Kind         : mouse
+     Protocol     : HID++ 4.2
+     Report Rate : 1ms
+     Serial number: 7C61EB01
+     Model ID:      4099C0950000
+     Unit ID:       7C61EB01
+                 1: BL1 42.00.B0016
+                 0: MPM 27.00.B0016
+                 3: 
+                 3: 
+                 3: 
+                 3: 
+                 3: 
+                 3: 
+                 3: 
+                 3: 
+                 3: 
+                 3: 
+     The power switch is located on the unknown.
+     Supports 32 HID++ 2.0 features:
+         0: ROOT                   {0000} V0     
+         1: FEATURE SET            {0001} V0     
+         2: DEVICE FW VERSION      {0003} V4     
+            Firmware: 1 BL1 42.00.B0016 AB0BFBB13A33
+            Firmware: 0 MPM 27.00.B0016 4099FBB13A33
+            Firmware: 3   
+            Firmware: 3   
+            Firmware: 3   
+            Firmware: 3   
+            Firmware: 3   
+            Firmware: 3   
+            Firmware: 3   
+            Firmware: 3   
+            Firmware: 3   
+            Firmware: 3   
+            Unit ID: 7C61EB01  Model ID: 4099C0950000  Transport IDs: {'wpid': '4099', 'usbid': 'C095'}
+         3: DEVICE NAME            {0005} V0     
+            Name: G502 X PLUS
+            Kind: mouse
+         4: WIRELESS DEVICE STATUS {1D4B} V0     
+         5: CONFIG CHANGE          {0020} V0     
+            Configuration: 00000000000000000000000000000000
+         6: UNIFIED BATTERY        {1004} V3     
+            Battery: 86%, BatteryStatus.DISCHARGING.
+         7: ADJUSTABLE DPI         {2201} V2     
+            Sensibilité (DPI) (saved): 850
+            Sensibilité (DPI)        : 2400
+         8: HIRES WHEEL            {2121} V0     
+            Multiplier: 8
+            Has invert: Normal wheel motion
+            Has ratchet switch: Normal wheel mode
+            High resolution mode
+            HID notification
+            Direction de la molette (saved): False
+            Direction de la molette        : False
+            Résolution de la molette (saved): False
+            Résolution de la molette        : True
+            Interception de la molette (saved): False
+            Interception de la molette        : False
+         9: RGB EFFECTS            {8071} V2     
+            Contrôle de LED (saved): Device
+            Contrôle de LED        : Device
+            LEDs Primaire        : None
+        10: PER KEY LIGHTING V2    {8081} V2     
+            Éclairage par touche (saved): {A:No change, B:No change, C:No change, D:No change, E:No change, F:No change, G:No change, H:No change}
+            Éclairage par touche        : {A:No change, B:No change, C:No change, D:No change, E:No change, F:No change, G:No change, H:No change}
+        11: ONBOARD PROFILES       {8100} V0     
+            Device Mode: On-Board
+            Profils embarqués (saved): Disabled
+            Profils embarqués        : Profile 1
+        12: MOUSE BUTTON SPY       {8110} V0     
+        13: REPORT RATE            {8060} V0     
+            Report Rate: 1ms
+            Taux de rapport (saved): 1ms
+            Taux de rapport        : 1ms
+        14: FORCE PAIRING          {1500} V0     
+        15: DFU                    {00D0} V3     
+        16: DEVICE RESET           {1802} V0     
+        17: unknown:1803           {0318} V0    internal, hidden, unknown:000010 
+        18: CONFIG DEVICE PROPS    {1806} V8     
+        19: unknown:1811           {1118} V0    internal, hidden, unknown:000010 
+        20: OOBSTATE               {1805} V0     
+        21: unknown:1830           {3018} V0    internal, hidden, unknown:000010 
+        22: unknown:1875           {7518} V0    internal, hidden, unknown:000010 
+        23: unknown:1861           {6118} V0    internal, hidden, unknown:000010 
+        24: unknown:1890           {9018} V0    internal, hidden, unknown:000008 
+        25: unknown:18A1           {A118} V0    internal, hidden, unknown:000010 
+        26: unknown:1801           {0118} V0    internal, hidden, unknown:000010 
+        27: unknown:1E00           {001E} V0    hidden 
+        28: unknown:1E22           {221E} V0    internal, hidden, unknown:000010 
+        29: unknown:1EB0           {B01E} V0    internal, hidden, unknown:000010 
+        30: unknown:18B1           {B118} V0    internal, hidden, unknown:000010 
+        31: unknown:18C0           {C018} V0    internal, hidden, unknown:000010 
+     Battery: 86%, BatteryStatus.DISCHARGING.
+
+
+PRO X Wireless Gaming Headset
+     Device path  : /dev/hidraw20
+     USB id       : 046d:0ABA
+     Codename     : PRO Headset
+     Kind         : headset
+     Protocol     : HID++ 4.2
+     Serial number: 
+     Model ID:      000000000ABA
+     Unit ID:       FFFFFFFF
+                 0: U1  12.01.B0203
+     Supports 7 HID++ 2.0 features:
+         0: ROOT                   {0000} V0     
+         1: FEATURE SET            {0001} V0     
+         2: DEVICE FW VERSION      {0003} V2     
+            Firmware: 0 U1  12.01.B0203 0ABA
+            Unit ID: FFFFFFFF  Model ID: 000000000ABA  Transport IDs: {'btid': '0000', 'btleid': '0000'}
+         3: DEVICE NAME            {0005} V0     
+            Name: PRO X Wireless Gaming Headset
+            Kind: None
+         4: EQUALIZER              {8310} V1     
+            Égaliseur (saved): {0: 0, 1: 0, 2: 0, 3: 0, 4: 0, 5: 0, 6: 0, 7: 0, 8: 0, 9: 0}
+            Égaliseur        : {0: 0, 1: 0, 2: 0, 3: 0, 4: 0, 5: 0, 6: 0, 7: 0, 8: 0, 9: 0}
+         5: SIDETONE               {8300} V0     
+            Tonalité latérale (saved): 0
+            Tonalité latérale        : 0
+         6: ADC MEASUREMENT        {1F20} V4     
+            Battery: 86% 4032mV , BatteryStatus.DISCHARGING.
+            Gestion de l'alimentation (saved): 30
+            Gestion de l'alimentation        : 30
+     Battery: 86% 4032mV , BatteryStatus.DISCHARGING.
+Récepteur Lightspeed
+  Device path  : /dev/hidraw23
+  USB id       : 046d:C541
+  Serial       : 74F67DCE
+  C Pending    : ff
+    0          : 01.02.B0028
+    1          : 01.27
+    3          : 88.49
+  Has 1 paired device(s) out of a maximum of 2.
+  Notifications: software present, wireless (0x000900)
+  Device activity counters: 1=5
+
+  1: Device not found
+
+Récepteur Lightspeed
+  Device path  : /dev/hidraw10
+  USB id       : 046d:C547
+  Serial       : 4E2A6B33
+  C Pending    : ff
+    0          : 04.02.B0009
+    1          : 02.09
+    3          : BD.CD
+  Has 1 paired device(s) out of a maximum of 2.
+  Notifications: software present, wireless (0x000900)
+  Device activity counters: 1=174
+
+  1: Device not found
+
+
+G915 WIRELESS RGB MECHANICAL GAMING KEYBOARD
+     Device path  : /dev/hidraw16
+     USB id       : 046d:C33E
+     Codename     : G915
+     Kind         : keyboard
+     Protocol     : HID++ 4.2
+     Report Rate : 1ms
+     Serial number: 
+     Model ID:      B354407CC33E
+     Unit ID:       11498180
+                 1: BOT 77.02.B0039
+                 3: 
+                 0: MPK 09.04.B0042
+                 3: 
+                 3: 
+     Supports 37 HID++ 2.0 features:
+         0: ROOT                   {0000} V0     
+         1: FEATURE SET            {0001} V0     
+         2: DEVICE FW VERSION      {0003} V4     
+            Firmware: 1 BOT 77.02.B0039 0000EC44D534
+            Firmware: 3   
+            Firmware: 0 MPK 09.04.B0042 C33E8A23A76B
+            Firmware: 3   
+            Firmware: 3   
+            Unit ID: 11498180  Model ID: B354407CC33E  Transport IDs: {'btleid': 'B354', 'wpid': '407C', 'usbid': 'C33E'}
+         3: DEVICE NAME            {0005} V0     
+            Name: G915 WIRELESS RGB MECHANICAL GAMING KEYBOARD
+            Kind: keyboard
+         4: WIRELESS DEVICE STATUS {1D4B} V0     
+         5: CONFIG CHANGE          {0020} V0     
+            Configuration: 11000000000000000000000000000000
+         6: BATTERY VOLTAGE        {1001} V3     
+            Battery: 98% 4160mV , BatteryStatus.FULL.
+         7: CHANGE HOST            {1814} V1     
+            Changer d'hôte        : 1:aymeric-fixe
+         8: HOSTS INFO             {1815} V1     
+            Host 0 (paired): aymeric-fixe
+            Host 1 (paired): 
+         9: RGB EFFECTS            {8071} V0     
+            Contrôle de LED (saved): Device
+            Contrôle de LED        : Device
+            LEDs Logo        : None
+            LEDs Primaire        : None
+        10: PER KEY LIGHTING V2    {8081} V2     
+            Éclairage par touche (saved): {A:No change, B:No change, C:No change, D:No change, E:No change, F:No change, G:No change, H:No change, I:No change, J:No change, K:No change, L:No change, M:No change, N:No change, O:No change, P:No change, Q:No change, R:No change, S:No change, T:No change, U:No change, V:No change, W:No change, X:No change, Y:No change, Z:No change, 1:No change, 2:No change, 3:No change, 4:No change, 5:No change, 6:No change, 7:No change, 8:No change, 9:No change, 0:No change, ENTER:No change, ESC:No change, BACKSPACE:No change, TAB:No change, SPACE:No change, -:No change, =:No change, [:No change, \:No change, KEY 46:No change, ~:No change, ;:No change, ':No change, `:No change, ,:No change, .:No change, /:No change, CAPS LOCK:No change, F1:No change, F2:No change, F3:No change, F4:No change, F5:No change, F6:No change, F7:No change, F8:No change, F9:No change, F10:No change, F11:No change, F12:No change, PRINT:No change, SCROLL LOCK:No change, PASTE:No change, INSERT:No change, HOME:No change, PAGE UP:No change, DELETE:No change, END:No change, PAGE DOWN:No change, RIGHT:No change, LEFT:No change, DOWN:No change, UP:No change, NUMLOCK:No change, KEYPAD /:No change, KEYPAD *:No change, KEYPAD -:No change, KEYPAD +:No change, KEYPAD ENTER:No change, KEYPAD 1:No change, KEYPAD 2:No change, KEYPAD 3:No change, KEYPAD 4:No change, KEYPAD 5:No change, KEYPAD 6:No change, KEYPAD 7:No change, KEYPAD 8:No change, KEYPAD 9:No change, KEYPAD 0:No change, KEYPAD .:No change, KEY 97:No change, COMPOSE:No change, POWER:No change, KEY 100:No change, KEY 101:No change, KEY 102:No change, KEY 103:No change, LEFT CTRL:No change, LEFT SHIFT:No change, LEFT ALT:No change, LEFT WINDOWS:No change, RIGHT CTRL:No change, RIGHT SHIFT:No change, RIGHT ALTGR:No change, RIGHT WINDOWS:No change, BRIGHTNESS:No change, PAUSE:No change, MUTE:No change, NEXT:No change, PREVIOUS:No change, G1:No change, G2:No change, G3:No change, G4:No change, G5:No change, LOGO:No change}
+            Éclairage par touche        : {A:No change, B:No change, C:No change, D:No change, E:No change, F:No change, G:No change, H:No change, I:No change, J:No change, K:No change, L:No change, M:No change, N:No change, O:No change, P:No change, Q:No change, R:No change, S:No change, T:No change, U:No change, V:No change, W:No change, X:No change, Y:No change, Z:No change, 1:No change, 2:No change, 3:No change, 4:No change, 5:No change, 6:No change, 7:No change, 8:No change, 9:No change, 0:No change, ENTER:No change, ESC:No change, BACKSPACE:No change, TAB:No change, SPACE:No change, -:No change, =:No change, [:No change, \:No change, KEY 46:No change, ~:No change, ;:No change, ':No change, `:No change, ,:No change, .:No change, /:No change, CAPS LOCK:No change, F1:No change, F2:No change, F3:No change, F4:No change, F5:No change, F6:No change, F7:No change, F8:No change, F9:No change, F10:No change, F11:No change, F12:No change, PRINT:No change, SCROLL LOCK:No change, PASTE:No change, INSERT:No change, HOME:No change, PAGE UP:No change, DELETE:No change, END:No change, PAGE DOWN:No change, RIGHT:No change, LEFT:No change, DOWN:No change, UP:No change, NUMLOCK:No change, KEYPAD /:No change, KEYPAD *:No change, KEYPAD -:No change, KEYPAD +:No change, KEYPAD ENTER:No change, KEYPAD 1:No change, KEYPAD 2:No change, KEYPAD 3:No change, KEYPAD 4:No change, KEYPAD 5:No change, KEYPAD 6:No change, KEYPAD 7:No change, KEYPAD 8:No change, KEYPAD 9:No change, KEYPAD 0:No change, KEYPAD .:No change, KEY 97:No change, COMPOSE:No change, POWER:No change, KEY 100:No change, KEY 101:No change, KEY 102:No change, KEY 103:No change, LEFT CTRL:No change, LEFT SHIFT:No change, LEFT ALT:No change, LEFT WINDOWS:No change, RIGHT CTRL:No change, RIGHT SHIFT:No change, RIGHT ALTGR:No change, RIGHT WINDOWS:No change, BRIGHTNESS:No change, PAUSE:No change, MUTE:No change, NEXT:No change, PREVIOUS:No change, G1:No change, G2:No change, G3:No change, G4:No change, G5:No change, LOGO:No change}
+        11: REPROG CONTROLS V4     {1B04} V4     
+            Interception des boutons/touches (saved): {Host Switch Channel 1:Normal, Host Switch Channel 2:Normal}
+            Interception des boutons/touches        : {Host Switch Channel 1:Normal, Host Switch Channel 2:Normal}
+        12: REPORT HID USAGE       {1BC0} V1     
+        13: ENCRYPTION             {4100} V0     
+        14: KEYBOARD DISABLE BY USAGE {4522} V0     
+        15: KEYBOARD LAYOUT 2      {4540} V0     
+        16: GKEY                   {8010} V0     
+            Interception des touches G et M (saved): False
+            Interception des touches G et M        : False
+        17: MKEYS                  {8020} V0     
+            LEDs de touche M (saved): {M1:False, M2:False, M3:False}
+            LEDs de touche M        : {M1:False, M2:False, M3:False}
+        18: MR                     {8030} V0     
+            LED de touche MR (saved): False
+            LED de touche MR        : False
+        19: BRIGHTNESS CONTROL     {8040} V0     
+            Contrôle de la luminosité (saved): 50
+            Contrôle de la luminosité        : 50
+        20: ONBOARD PROFILES       {8100} V0     
+            Device Mode: On-Board
+            Profils embarqués (saved): Profile 1
+            Profils embarqués        : Profile 1
+        21: REPORT RATE            {8060} V0     
+            Report Rate: 1ms
+            Taux de rapport (saved): 1ms
+            Taux de rapport        : 1ms
+        22: DFUCONTROL SIGNED      {00C2} V0     
+        23: DFU                    {00D0} V3     
+        24: DEVICE RESET           {1802} V0     
+        25: unknown:1803           {0318} V0    internal, hidden 
+        26: CONFIG DEVICE PROPS    {1806} V8     
+        27: unknown:1813           {1318} V0    internal, hidden 
+        28: OOBSTATE               {1805} V0     
+        29: unknown:1830           {3018} V0    internal, hidden 
+        30: unknown:1890           {9018} V0    internal, hidden 
+        31: unknown:1891           {9118} V0    internal, hidden 
+        32: unknown:18A1           {A118} V0    internal, hidden 
+        33: unknown:1E00           {001E} V0    hidden 
+        34: unknown:1EB0           {B01E} V0    internal, hidden 
+        35: unknown:1861           {6118} V0    internal, hidden 
+        36: unknown:18B0           {B018} V0    internal, hidden 
+     Has 2 reprogrammable keys:
+         0: Host Switch Channel 1     , default: Hostswitch Channel 1        => Hostswitch Channel 1      
+             persistently_divertable, divertable, pos:1, group:0, group mask:empty
+             reporting: default
+         1: Host Switch Channel 2     , default: Hostswitch Channel 2        => Hostswitch Channel 2      
+             persistently_divertable, divertable, pos:2, group:0, group mask:empty
+             reporting: default
+     Battery: 98% 4160mV , BatteryStatus.FULL.
