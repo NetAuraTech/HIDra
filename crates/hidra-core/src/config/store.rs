@@ -52,7 +52,7 @@ impl ConfigStore {
 
     /// Open the store at the default location (`~/.config/hidra`).
     #[must_use]
-    pub fn default() -> Self {
+    pub fn at_default_root() -> Self {
         Self::open(super::default_root())
     }
 

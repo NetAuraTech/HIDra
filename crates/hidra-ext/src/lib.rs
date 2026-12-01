@@ -101,6 +101,6 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&meta).expect("metadata is valid JSON");
         assert_eq!(v["uuid"], "hidra-focus@netauratech.net");
         assert_eq!(v["main"], "extension.js");
-        assert!(v["shell-version"].as_array().unwrap().len() > 0);
+        assert!(!v["shell-version"].as_array().unwrap().is_empty());
     }
 }

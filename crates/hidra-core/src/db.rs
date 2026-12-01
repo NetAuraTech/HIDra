@@ -136,9 +136,9 @@ impl CoreApi {
             .iter()
             .any(|id| id == &global.default_profile)
         {
-            if let Err(e) = store.save_profile(&crate::config::default_profile()) {
+            let _ = store.save_profile(&crate::config::default_profile()).inspect_err(|e| {
                 eprintln!("hidra: cannot persist default profile: {e}");
-            }
+            });
         }
         *self.active.lock().unwrap() = Some(global.default_profile);
     }

@@ -246,22 +246,13 @@ pub enum MacroActionKind {
 
 /// The install state of the bundled GNOME extension (spec §7: versioned in
 /// `config.json`).
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, serde::Serialize, serde::Deserialize)]
 pub struct ExtensionState {
     /// Whether the extension is installed.
     pub installed: bool,
     /// The installed extension version, if any.
     #[serde(default)]
     pub version: Option<String>,
-}
-
-impl Default for ExtensionState {
-    fn default() -> Self {
-        Self {
-            installed: false,
-            version: None,
-        }
-    }
 }
 
 /// The global Config store file (`config.json`) (spec §5).

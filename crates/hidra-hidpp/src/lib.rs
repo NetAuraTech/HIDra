@@ -46,7 +46,7 @@ pub enum TransportError {
 
 impl From<HidError> for TransportError {
     fn from(value: HidError) -> Self {
-        Self::Io(std::io::Error::new(std::io::ErrorKind::Other, value))
+        Self::Io(std::io::Error::other(value))
     }
 }
 

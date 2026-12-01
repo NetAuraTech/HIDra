@@ -14,7 +14,6 @@ pub use fake::FakeDevice;
 
 /// A Device's HID++ read/write surface — the single seam through which the
 /// Core talks to hardware.
-
 pub trait Device: Send {
     /// The Device serial (used for dedupe — a Device paired to N Receivers
     /// yields N child nodes with the same serial; spec §2).

@@ -1,0 +1,109 @@
+# Contributing to HIDra
+
+This file tells a fresh agent or human how to **build, test, and extend** HIDra
+from a clean checkout. For the architecture read [`docs/spec/hidra-spec.md`](docs/spec/hidra-spec.md)
+and [`docs/adr/`](docs/adr/); for the vocabulary read [`GLOSSARY.md`](GLOSSARY.md).
+
+## Toolchain
+
+- **Rust stable** — `rust-toolchain.toml` pins `channel = "stable"` (spec §7
+  targets 1.100.x). `rustup` auto-installs it on first `cargo` run.
+- **`dbus-daemon`** — needed only by the D-Bus integration test (it runs a
+  private bus and skips cleanly without it): `sudo apt-get install dbus`.
+- **No C dependencies for the Core.** `async-hid`, `openlogi-hidpp`, `zbus` and
+  `evdev` are pure Rust, so there is nothing to build beyond Rust itself. (The
+  Tauri UI, once implemented, will add the system deps listed in the CI file.)
+
+## The verification gate
+
+These are the three commands that must be green (CI runs exactly these, plus
+`--all-targets` on clippy):
+
+```sh
+cargo build --workspace
+cargo test --workspace
+cargo clippy --workspace -- -D warnings
+```
+
+Run `cargo clippy --workspace --all-targets -- -D warnings` locally to also
+lint tests/examples (the ticket's command is the `--workspace` form; both must
+pass).
+
+## Layout quick reference
+
+- `crates/hidra-core` — the Core. `src/` has the three test seams
+  (`device/`, `input/`, `focus/`), the Config store (`config/`), the D-Bus API
+  (`db.rs`), the watchdog (`watchdog.rs`), and the `hidra-core` binary
+  (`main.rs`).
+- `crates/hidra-hidpp` — the thin `async-hid` → `openlogi-hidpp` `RawHidChannel`
+  adapter. **Do not reimplement HID++ framing here**; that crate is reused.
+- `crates/hidra-ext` — the GNOME extension's focus D-Bus contract.
+- `crates/hidra-ui` — the UI's D-Bus client proxy (pins the contract).
+- `packaging/` — the systemd unit and the udev rule.
+
+## Writing tests
+
+Tests observe **external behavior at the seams** — never internals. The seams
+and their fakes:
+
+| Seam | Trait (`hidra-core`) | Fake |
+|---|---|---|
+| Device | `device::Device` | `device::fake::FakeDevice` |
+| Host input | `input::InputChannel` | `input::MemoryInputChannel` |
+| Focus | `focus::FocusProvider` | `focus::MemoryFocusProvider` |
+
+Conventions:
+
+- **Fixtures are honest.** The `FakeDevice` fixtures are seeded from the real
+  `solaar show` dump (research branch `research/r1-protocol-linux-stack` →
+  `docs/research/assets/`): real serials (`7C61EB01`), feature ids
+  (`0x1004`, `0x2201`, `0x8110`), battery/DPI values. When you add a fixture,
+  keep it faithful to the dump.
+- **Assert the observable.** A Device test asserts a read (and, after a write,
+  the new read). An input test asserts the exact reinjected event sequence. A
+  focus test asserts the id + the signal. A D-Bus test asserts the returned
+  value.
+- **Config store** tests cover the JSON round-trip, the atomic write (no stray
+  `.tmp`, valid target), and the `schema_version` gate.
+- The **D-Bus integration test** (`crates/hidra-core/tests/dbus_integration.rs`)
+  runs the real server (`db::serve`, which claims the bus name — the
+  `Type=dbus` contract) and the real `hidra-ui` proxy over a private
+  `dbus-daemon`. It is the authoritative wire round-trip proof.
+
+## Extending the Core
+
+- **New device feature / read**: add it behind `device::Device` (or the
+  feature layer that wraps it); drive it from the Activation engine (P3) or the
+  UI via the D-Bus API. Tests go through the `Device` seam.
+- **New D-Bus method**: add it to the **server** in `hidra-core/src/db.rs`
+  (`#[interface]`) *and* the **client** in `hidra-ui/src/lib.rs` (`#[proxy]`),
+  keeping the name/path/method identical. The in-process and integration tests
+  then exercise it.
+- **New Config type**: add it in `config/mod.rs` with `serde` derives, wire it
+  into `Profile`/`GlobalConfig`, and add a round-trip test in `config/store.rs`.
+  Bump `SCHEMA_VERSION` only on a breaking layout change.
+
+## Running locally against a scratch config
+
+```sh
+HIDRA_CONFIG_ROOT=/tmp/hidra-scratch cargo run -p hidra-core
+# (separate shell)
+HIDRA_CONFIG_ROOT=/tmp/hidra-scratch cargo run -p hidra-core -- client list-profiles
+```
+
+## One-time system setup (real hardware, not CI)
+
+These are the rootless install steps (ADR-0006) — a single `sudo` for the udev
+rule, then linger. They do **not** run in CI.
+
+```sh
+sudo install -Dm 0644 packaging/udev/70-hidra.rules /etc/udev/rules.d/
+sudo udevadm control --reload-rules
+sudo udevadm trigger
+
+install -Dm 0644 packaging/systemd/hidra-core.service \
+    "$HOME/.config/systemd/user/hidra-core.service"
+systemctl --user daemon-reload
+systemctl --user enable --now hidra-core
+loginctl enable-linger
+```

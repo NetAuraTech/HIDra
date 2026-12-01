@@ -99,7 +99,7 @@ mod fake {
 
     impl InputChannel for MemoryInputChannel {
         fn reinject(&mut self, event: &InputEvent) -> Result<(), InputChannelError> {
-            self.reinjected.push(event.clone());
+            self.reinjected.push(*event);
             Ok(())
         }
     }
