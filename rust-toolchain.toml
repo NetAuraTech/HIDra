@@ -1,0 +1,7 @@
+# HIDra targets the current Rust stable (spec §7: "Rust stable 1.100.x").
+# The floor is the highest MSRV in the dependency set (tauri / webkit2gtk-sys
+# = 1.92, per research r1-C §0); the workspace pins 1.99 as its own floor to
+# track stable without a frozen floor. CI installs `stable` and builds here.
+[toolchain]
+channel = "stable"
+components = ["rustfmt", "clippy"]

@@ -1,0 +1,17 @@
+[package]
+name = "hidra-ui"
+description = "HIDra UI (Tauri) placeholder: the D-Bus client seam the UI builds on. The real Tauri window (5 tabs, tray) lands in a later ticket; this crate pins the client-side proxy for the Core's D-Bus API."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lib]
+name = "hidra_ui"
+path = "src/lib.rs"
+
+[dependencies]
+zbus.workspace = true
+serde.workspace = true

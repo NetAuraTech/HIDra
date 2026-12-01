@@ -1,0 +1,23 @@
+[package]
+name = "hidra-hidpp"
+description = "Thin HID++ transport layer: bridges async-hid (hidraw) onto openlogi-hidpp's RawHidChannel. Reuses the public openlogi-hidpp crate for all HID++ framing; does not reimplement it."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lib]
+name = "hidra_hidpp"
+path = "src/lib.rs"
+
+[dependencies]
+openlogi-hidpp.workspace = true
+async-hid.workspace = true
+futures.workspace = true
+thiserror.workspace = true
+async-trait.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true

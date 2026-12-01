@@ -1,0 +1,16 @@
+[package]
+name = "hidra-ext"
+description = "HIDra's bundled GNOME Shell extension: exposes the focused window's WM_CLASS over the session D-Bus (GetFocusedWmClass + change signal) so the Core can do per-app Profile activation on GNOME Wayland."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lib]
+name = "hidra_ext"
+path = "src/lib.rs"
+
+[dev-dependencies]
+serde_json.workspace = true

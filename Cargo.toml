@@ -1,0 +1,37 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/hidra-core",
+    "crates/hidra-hidpp",
+    "crates/hidra-ext",
+    "crates/hidra-ui",
+]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.99"
+license = "MIT"
+authors = ["NetAuraTech"]
+repository = "https://github.com/NetAuraTech/HIDra"
+version = "0.1.0"
+
+[workspace.dependencies]
+# Core (headless daemon, tokio) — versions pinned per docs/research r1-C §7.
+tokio = { version = "1.54", features = ["full"] }
+# zbus 6 with its `tokio` feature drives D-Bus I/O on the same tokio runtime
+# as the daemon's loop — one runtime, no driver ambiguity.
+zbus = { version = "6.6", features = ["tokio"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+async-trait = "0.1"
+futures = "0.3"
+anyhow = "1"
+thiserror = "2"
+# HID++ protocol — thin reuse of the public, maintained crate (0BSD).
+openlogi-hidpp = "0.9.0"
+async-hid = "0.5.3"
+# Host-side input (uinput / evdev) — pure Rust.
+evdev = "0.13"
+
+[profile.release]
+opt-level = 2
