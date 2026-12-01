@@ -1,0 +1,40 @@
+# HIDra Core — systemd user service (spec §7).
+#
+#   - Type=dbus + BusName= : the unit is "started" only once the Core owns
+#     net.netauratech.hidra1. The binary claims that name in `db::serve`
+#     before serving, so readiness is defined by the interface being live
+#     (ADR-0001).
+#   - WatchdogSec= : the Core answers with `WATCHDOG=1` (see
+#     `hidra_core::watchdog`); a hung Core is killed and Restart= relaunches.
+#   - Restart=always : crash safety. The kernel releases evdev grabs and closes
+#     hidraw fds on process death (relied upon, not guarded — ADR-0001); the
+#     watchdog + restart cover hangs and crashes.
+#   - After=graphical-session.target : starts with the session; with linger
+#     (ADR-0006) it also runs headless/after logoff.
+#
+# Install (one-time; the `hidra-core` binary is placed at ~/.local/bin by the
+# install step — see README / CONTRIBUTING):
+#   install -Dm 0644 packaging/systemd/hidra-core.service \
+#       "$HOME/.config/systemd/user/hidra-core.service"
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now hidra-core
+#   loginctl enable-linger          # keep it alive headless (ADR-0006)
+
+[Unit]
+Description=HIDra Core — Logitech G Hub port for Linux (headless daemon)
+Documentation=https://github.com/NetAuraTech/HIDra
+After=graphical-session.target
+
+[Service]
+Type=dbus
+BusName=net.netauratech.hidra1
+ExecStart=%h/.local/bin/hidra-core run
+WatchdogSec=20
+Restart=always
+RestartSec=5
+# Soft degradation (ADR-0006): a missing right degrades a feature, it does not
+# crash the Core.
+Environment=HIDRA_LOG_LEVEL=info
+
+[Install]
+WantedBy=graphical-session.target

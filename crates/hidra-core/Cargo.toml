@@ -1,0 +1,31 @@
+[package]
+name = "hidra-core"
+description = "HIDra Core: the headless daemon (systemd user service) that owns all device access — HID++ I/O, host input capture, focus, and Profile Activation. Talks to the UI over the session D-Bus."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lib]
+name = "hidra_core"
+path = "src/lib.rs"
+
+[[bin]]
+name = "hidra-core"
+path = "src/main.rs"
+
+[dependencies]
+zbus.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+evdev.workspace = true
+futures.workspace = true
+libc = "0.2"
+
+[dev-dependencies]
+hidra-ui = { path = "../hidra-ui" }
