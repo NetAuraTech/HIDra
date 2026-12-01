@@ -95,10 +95,18 @@ pub fn notify_ready() {
 /// `WatchdogSec=20` unit) when systemd did not set it.
 #[must_use]
 pub fn watchdog_interval() -> Duration {
-    std::env::var("WATCHDOG_USEC")
+    let usec = std::env::var("WATCHDOG_USEC")
         .ok()
         .and_then(|s| s.parse::<u64>().ok())
-        .filter(|&usec| usec > 0)
+        .filter(|&usec| usec > 0);
+    interval_from_usec(usec)
+}
+
+/// Pure form of [`watchdog_interval`] (no env access) — the seam the unit test
+/// exercises.
+#[must_use]
+pub fn interval_from_usec(usec: Option<u64>) -> Duration {
+    usec.filter(|&usec| usec > 0)
         .map(|usec| Duration::from_micros(usec / 2))
         .unwrap_or_else(|| Duration::from_secs(10))
 }
@@ -124,31 +132,26 @@ pub async fn watchdog_loop() {
 mod tests {
     use super::*;
 
-    // These tests mutate process-global environment variables, so they must
-    // not run concurrently with anything else in the process.
-    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     #[test]
-    fn watchdog_interval_defaults_to_ten_seconds() {
-        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        std::env::remove_var("WATCHDOG_USEC");
-        assert_eq!(watchdog_interval(), Duration::from_secs(10));
+    fn interval_defaults_to_ten_seconds_when_unset() {
+        // Without WATCHDOG_USEC (systemd absent), the loop keeps a sane cadence
+        // that matches a `WatchdogSec=20` unit (ping at half the 20 s budget).
+        assert_eq!(interval_from_usec(None), Duration::from_secs(10));
+        assert_eq!(interval_from_usec(Some(0)), Duration::from_secs(10));
     }
 
     #[test]
-    fn watchdog_interval_is_half_the_systemd_budget() {
-        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    fn interval_is_half_the_systemd_budget() {
         // systemd sets WATCHDOG_USEC = 2 × WatchdogSec; we ping at half, i.e.
         // once per WatchdogSec, so a ping always lands inside the window.
-        std::env::set_var("WATCHDOG_USEC", "20_000_000"); // 20 s budget
-        assert_eq!(watchdog_interval(), Duration::from_secs(10));
+        assert_eq!(interval_from_usec(Some(20_000_000)), Duration::from_secs(10));
+        assert_eq!(interval_from_usec(Some(30_000_000)), Duration::from_secs(15));
     }
 
     #[test]
     fn sd_notify_is_a_noop_without_a_notify_socket() {
-        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        // Must not panic (or block) when systemd is not present.
-        std::env::remove_var("NOTIFY_SOCKET");
-        sd_notify("WATCHDOG=1\n");
+        // Must not panic (or block) when systemd is not present. `NOTIFY_SOCKET`
+        // is absent in the test environment, so this is a no-op.
+        sd_notify("WATCHDOG=1");
     }
 }
