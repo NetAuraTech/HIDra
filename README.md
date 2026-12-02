@@ -9,10 +9,13 @@ rootless: no setuid, no groups at runtime.
 G915 (keyboard) · G502 X Plus (mouse) · PRO X (headset)
 ```
 
-> **Status: T1 — scaffold, CI & Core skeleton** (ticket #12, spec #11). The
-> workspace, CI, and the Core's test seams + Config store are in place and
-> green in CI. See `docs/spec/hidra-spec.md` for the full design and
-> `docs/adr/` for the decisions.
+> **Status: T1 done · T2 PoC in progress** (spec #11). The workspace, CI, and
+> the Core's test seams + Config store are green in CI (T1, #12). The **T2 UBS
+> PoC** (#13) adds `hidra devices` / `hidra set-dpi` — the real-device read +
+> DPI write→read round-trip; its decisions are unit-tested in CI, and the
+> transport is proven on the host machine (the hardware gate). See
+> `docs/spec/hidra-spec.md` for the full design and `docs/adr/` for the
+> decisions; `CONTRIBUTING.md` for the host run sequence.
 
 ## The architecture in one line
 
@@ -68,6 +71,18 @@ cargo run -p hidra-core                    # == `hidra-core run`
 cargo run -p hidra-core -- client list-profiles
 cargo run -p hidra-core -- client active-profile
 ```
+
+### The T2 PoC (real hardware — the device-layer gate)
+
+`hidra devices` and `hidra set-dpi <n>` are the T2 PoC (#13): they enumerate
+the Logitech Devices, resolve each one's live Channel (the G502 X is paired to
+two Receivers — PowerPlay `c53a` **and** dongle `c547` — and the PoC dedupes
+by serial, keeping the Channel whose ping answers first), read the battery,
+and do a full DPI write→read round-trip. **CI never runs them** (no hidraw in
+a container) — their decisions are unit-tested in `hidra-core`, and the real
+transport is proven on the host. See
+[CONTRIBUTING.md](CONTRIBUTING.md) for the full command sequence and the
+expected `devices` / `set-dpi` output.
 
 - `HIDRA_CONFIG_ROOT=/path` points the Config store somewhere other than
   `~/.config/hidra` (useful for a scratch run).

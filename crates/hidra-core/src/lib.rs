@@ -25,4 +25,5 @@ pub mod db;
 pub mod device;
 pub mod focus;
 pub mod input;
+pub mod poc;
 pub mod watchdog;

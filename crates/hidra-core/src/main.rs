@@ -5,17 +5,25 @@
 //!   until signalled. This is what the `hidra-core.service` unit executes.
 //! - `client <method>` — a tiny D-Bus client (the smoke path the README/CI
 //!   smoke test use): `list-profiles` or `active-profile`.
+//! - `devices` — **T2 PoC**: enumerate the Logitech Devices, resolve each one's
+//!   live Channel, print WPID / serial / battery / receiver.
+//! - `set-dpi <n>` — **T2 PoC**: write the G502 X's DPI and read it back (the
+//!   round-trip). These two are real-hardware commands; they are not run in CI.
 //!
 //! Run it from a normal shell (no systemd) for a quick check:
 //! ```sh
 //! cargo run -p hidra-core                      # serve on the session bus
 //! cargo run -p hidra-core -- client list-profiles
+//! cargo run -p hidra-core -- devices            # T2 PoC (real hardware)
+//! cargo run -p hidra-core -- set-dpi 2400       # T2 PoC (real hardware)
 //! ```
 
 use std::path::PathBuf;
 
+use hidpp::protocol::ProtocolVersion;
 use hidra_core::config::default_root;
 use hidra_core::db::{self, CoreApi};
+use hidra_core::poc;
 use zbus::proxy;
 
 /// The D-Bus coordinates the Core serves (re-used by the `client` subcommand;
@@ -56,10 +64,75 @@ async fn main() -> anyhow::Result<()> {
         Some("client") => {
             client(args.get(1).map(String::as_str).unwrap_or("list-profiles")).await
         }
+        // The T2 UBS PoC — real-hardware commands (not run in CI):
+        Some("devices") => devices().await,
+        Some("set-dpi") => set_dpi(args.get(1).map(String::as_str)).await,
         Some("run") | None => run().await,
         Some(other) => anyhow::bail!(
-            "unknown subcommand {other:?} (use `run` or `client <list-profiles|active-profile>`)"
+            "unknown subcommand {other:?} (use `run`, `client <list-profiles|active-profile>`, `devices`, or `set-dpi <n>`)"
         ),
+    }
+}
+
+/// `hidra devices` — enumerate the Logitech Devices, resolve each one's live
+/// Channel, and print its WPID / serial / battery / receiver.
+async fn devices() -> anyhow::Result<()> {
+    match poc::discover::devices().await {
+        Ok(reports) if reports.is_empty() => {
+            println!("no Logitech Devices found");
+            Ok(())
+        }
+        Ok(reports) => {
+            for report in &reports {
+                let protocol = match report.protocol {
+                    Some(version) => format!("HID++ {}", protocol_version(&version)),
+                    None => String::from("offline (no live Channel)"),
+                };
+                println!("{:<8} {}", report.kind, protocol);
+                println!("  serial   : {}", report.serial);
+                println!("  wpid/pid : {:#06x}", report.wpid);
+                println!("  channel  : {}", report.channel_node);
+                println!("  battery  : {}", report.battery);
+            }
+            Ok(())
+        }
+        Err(e) => {
+            eprintln!("hidra devices: {e}");
+            Err(e)
+        }
+    }
+}
+
+/// `hidra set-dpi <n>` — write the G502 X's DPI on its live Channel and read
+/// it back (the round-trip proof).
+async fn set_dpi(arg: Option<&str>) -> anyhow::Result<()> {
+    let Some(arg) = arg else {
+        anyhow::bail!("usage: hidra set-dpi <n>  (400..=25600)");
+    };
+    let n: u32 = arg
+        .parse()
+        .map_err(|_| anyhow::anyhow!("DPI value {arg:?} is not a number"))?;
+    let n = hidra_core::poc::ids::validate_dpi(n).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let (written, read_back) = poc::discover::set_dpi(n).await?;
+    println!("wrote    : {written}");
+    println!("read back: {read_back}");
+    if written == read_back {
+        println!("round-trip OK ({written} -> {read_back})");
+    } else {
+        println!("round-trip MISMATCH (wrote {written}, read {read_back})");
+    }
+    Ok(())
+}
+
+/// Render a [`ProtocolVersion`] as `4.2` (the form the solaar dumps and the
+/// research notes use).
+fn protocol_version(version: &ProtocolVersion) -> String {
+    match version {
+        ProtocolVersion::V10 => String::from("1.0"),
+        ProtocolVersion::V20 {
+            protocol_num,
+            target_sw,
+        } => format!("{protocol_num}.{target_sw}"),
     }
 }
 
