@@ -1,16 +1,19 @@
-//! Pure, hardware-free PoC logic — everything that does **not** open a real
-//! hidraw node lives here so it is unit-testable in plain CI.
+//! Pure, hardware-free decision logic for the Detection & Channel engine —
+//! everything that does **not** open a real hidraw node lives here so it is
+//! unit-testable in plain CI.
 //!
-//! The transport layer ([`super::discover`]) and the commands that open real
-//! nodes ([`super::discover`]) are async and hardware-only; they are
-//! deliberately **not** exercised in CI (spec §11: the PoC bin is simply not
-//! run there). What *is* exercised in CI is this module — the recognition,
-//! addressing, dedupe, validation and value-formatting decisions the PoC
-//! makes — so a logic regression is caught before the hardware gate.
+//! The transport layer ([`super::transport`]) — enumeration over real hidraw
+//! nodes, pinging, and the reads of firmware/battery — is async and
+//! hardware-only, and is deliberately **not** exercised in CI (no hidraw in a
+//! container). What *is* exercised in CI is this module: the recognition,
+//! addressing, serial-dedupe, DPI-validation, and value-formatting decisions
+//! the engine makes, so a logic regression is caught before the hardware gate.
 //!
-//! Facts are sourced from the research branches `research/r1-protocol-linux-stack`
-//! (r1-A) and `research/r3-receiver-powerplay-channel` (r3); the GLOSSARY.md
-//! vocabulary (Device, Receiver, Channel, WPID) is used throughout.
+//! Promoted from the T2 UBS PoC (`poc/ids`); the PoC's transport half became
+//! [`super::transport`]. Facts are sourced from the research branches
+//! `research/r1-protocol-linux-stack` (r1-A) and
+//! `research/r3-receiver-powerplay-channel` (r3); the GLOSSARY.md vocabulary
+//! (Device, Receiver, Channel, WPID) is used throughout.
 
 use crate::device::DeviceKind;
 
@@ -167,6 +170,23 @@ pub struct NodeHit {
 pub fn dedupe_by_serial(hits: Vec<NodeHit>) -> Option<NodeHit> {
     let first = hits.first()?.clone();
     hits.into_iter().find(|h| h.live).or(Some(first))
+}
+
+/// Format a firmware version read from DEVICE FW VERSION (`0x0003`) into its
+/// display string, or `None` when the device reported no firmware.
+///
+/// The value is a firmware entity's `prefix number.revision.build` (e.g.
+/// `MPM 27.00.B0016` for the G502 X's main application), carried as ASCII
+/// bytes. A HID++ read is NUL-padded to a fixed width, so trailing NULs are
+/// trimmed before the value is returned. The production transport produces the
+/// same `prefix number.revision.build` shape (from the `0x0003` entity fields),
+/// so this single formatter serves both the fake and the real read.
+#[must_use]
+pub fn format_firmware(bytes: &[u8]) -> Option<String> {
+    let end = bytes.iter().rposition(|b| *b != 0)?;
+    let s = std::str::from_utf8(&bytes[..=end]).ok()?;
+    let s = s.trim();
+    (!s.is_empty()).then(|| s.to_string())
 }
 
 /// The battery value "as-is" for a G502 X: the raw wire fields its UNIFIED
@@ -368,5 +388,18 @@ mod tests {
             "BATTERY VOLTAGE 0x1001: 4160 mV (mV-table estimate, not a true %)"
         );
         assert_eq!(adc_battery_line(4032), "ADC MEASUREMENT 0x1F20: 4032 mV");
+    }
+
+    #[test]
+    fn format_firmware_trims_nul_padding() {
+        // A HID++ read is NUL-padded; the formatter trims it to the version.
+        let padded = format!("{}{}", "MPM 27.00.B0016", "\0\0\0");
+        assert_eq!(
+            format_firmware(padded.as_bytes()).as_deref(),
+            Some("MPM 27.00.B0016")
+        );
+        // An all-NUL / empty read yields no firmware.
+        assert_eq!(format_firmware(&[0, 0, 0]), None);
+        assert_eq!(format_firmware(&[]), None);
     }
 }

@@ -5,17 +5,22 @@
 //!   until signalled. This is what the `hidra-core.service` unit executes.
 //! - `client <method>` — a tiny D-Bus client (the smoke path the README/CI
 //!   smoke test use): `list-profiles` or `active-profile`.
-//! - `devices` — **T2 PoC**: enumerate the Logitech Devices, resolve each one's
-//!   live Channel, print WPID / serial / battery / receiver.
-//! - `set-dpi <n>` — **T2 PoC**: write the G502 X's DPI and read it back (the
-//!   round-trip). These two are real-hardware commands; they are not run in CI.
+//! - `devices` — the Detection & Channel engine (T3): enumerate the Logitech
+//!   Devices, resolve each one's live Channel, print serial / firmware /
+//!   battery / receiver.
+//! - `set-dpi <n>` — write the G502 X's DPI on its live Channel and read it back.
+//! - `managers` — list the competing HID++ managers currently running (feeds the
+//!   UI conflict badge).
+//!
+//! These hardware commands open real hidraw nodes and are not run in CI.
 //!
 //! Run it from a normal shell (no systemd) for a quick check:
 //! ```sh
 //! cargo run -p hidra-core                      # serve on the session bus
 //! cargo run -p hidra-core -- client list-profiles
-//! cargo run -p hidra-core -- devices            # T2 PoC (real hardware)
-//! cargo run -p hidra-core -- set-dpi 2400       # T2 PoC (real hardware)
+//! cargo run -p hidra-core -- devices            # T3 Detection engine (real hardware)
+//! cargo run -p hidra-core -- set-dpi 2400       # T3 DPI write (real hardware)
+//! cargo run -p hidra-core -- managers           # T3 competing-manager detection
 //! ```
 
 use std::path::PathBuf;
@@ -23,7 +28,7 @@ use std::path::PathBuf;
 use hidpp::protocol::ProtocolVersion;
 use hidra_core::config::default_root;
 use hidra_core::db::{self, CoreApi};
-use hidra_core::poc;
+use hidra_core::detection::{self, transport};
 use zbus::proxy;
 
 /// The D-Bus coordinates the Core serves (re-used by the `client` subcommand;
@@ -64,20 +69,21 @@ async fn main() -> anyhow::Result<()> {
         Some("client") => {
             client(args.get(1).map(String::as_str).unwrap_or("list-profiles")).await
         }
-        // The T2 UBS PoC — real-hardware commands (not run in CI):
+        // The T3 Detection & Channel engine — real-hardware commands (not run in CI):
         Some("devices") => devices().await,
         Some("set-dpi") => set_dpi(args.get(1).map(String::as_str)).await,
+        Some("managers") => managers().await,
         Some("run") | None => run().await,
         Some(other) => anyhow::bail!(
-            "unknown subcommand {other:?} (use `run`, `client <list-profiles|active-profile>`, `devices`, or `set-dpi <n>`)"
+            "unknown subcommand {other:?} (use `run`, `client <list-profiles|active-profile>`, `devices`, `set-dpi <n>`, or `managers`)"
         ),
     }
 }
 
 /// `hidra devices` — enumerate the Logitech Devices, resolve each one's live
-/// Channel, and print its WPID / serial / battery / receiver.
+/// Channel, and print its serial / firmware / battery / receiver.
 async fn devices() -> anyhow::Result<()> {
-    match poc::discover::devices().await {
+    match transport::devices().await {
         Ok(reports) if reports.is_empty() => {
             println!("no Logitech Devices found");
             Ok(())
@@ -91,6 +97,10 @@ async fn devices() -> anyhow::Result<()> {
                 println!("{:<8} {}", report.kind, protocol);
                 println!("  serial   : {}", report.serial);
                 println!("  wpid/pid : {:#06x}", report.wpid);
+                println!(
+                    "  firmware : {}",
+                    report.firmware.as_deref().unwrap_or("(unreadable)")
+                );
                 println!("  channel  : {}", report.channel_node);
                 println!("  battery  : {}", report.battery);
             }
@@ -112,14 +122,30 @@ async fn set_dpi(arg: Option<&str>) -> anyhow::Result<()> {
     let n: u32 = arg
         .parse()
         .map_err(|_| anyhow::anyhow!("DPI value {arg:?} is not a number"))?;
-    let n = hidra_core::poc::ids::validate_dpi(n).map_err(|e| anyhow::anyhow!("{e}"))?;
-    let (written, read_back) = poc::discover::set_dpi(n).await?;
+    let n = detection::validate_dpi(n).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let (written, read_back) = transport::set_dpi(n).await?;
     println!("wrote    : {written}");
     println!("read back: {read_back}");
     if written == read_back {
         println!("round-trip OK ({written} -> {read_back})");
     } else {
         println!("round-trip MISMATCH (wrote {written}, read {read_back})");
+    }
+    Ok(())
+}
+
+/// `hidra managers` — report the competing HID++ managers (Solaar, Piper) that
+/// are currently running, so the UI can show its conflict badge.
+async fn managers() -> anyhow::Result<()> {
+    use detection::managers::{ProcList, active_managers};
+
+    let active = active_managers(&mut ProcList);
+    if active.is_empty() {
+        println!("no competing HID++ managers running");
+    } else {
+        for manager in &active {
+            println!("{} (process: {})", manager.name, manager.process);
+        }
     }
     Ok(())
 }

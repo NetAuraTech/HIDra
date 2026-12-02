@@ -1,14 +1,20 @@
-//! The PoC's **real** device path: enumerate hidraw, ping each managed Device's
-//! child node to find the live Channel, read the battery (and feature set),
-//! and write + read back DPI — all over the [`hidra_hidpp`] transport (the
-//! `RawHidChannel` `hidra-hidpp` provides on `async-hid`) and the public
+//! The Detection & Channel engine's **real** device path: enumerate hidraw,
+//! ping each managed Device's child node to find the live Channel, read the
+//! firmware version (`DEVICE FW VERSION 0x0003`), the battery (and feature
+//! set), and write + read back DPI — all over the [`hidra_hidpp`] transport
+//! (the `RawHidChannel` `hidra-hidpp` provides on `async-hid`) and the public
 //! `openlogi-hidpp` feature types. No HID++ framing is reimplemented here.
 //!
-//! This module is the one place in the PoC that touches hardware, so it is
-//! **not** exercised in CI (no hidraw in a container); the *decisions* it makes
-//! live in [`super::ids`] and are unit-tested there. Entry points:
+//! This is the async, hardware-only half of the Detection engine ([`super`]):
+//! it is the one place that opens real hidraw nodes, so it is **not**
+//! exercised in CI (no hidraw in a container) — real-device enumeration is
+//! verified on the host afterwards. The *decisions* it makes (recognition,
+//! addressing, serial dedupe, value formatting) live in [`super::ids`] and the
+//! sync core in [`super::detect_devices`] / [`super::Detector`], and are
+//! unit-tested against in-memory `Device` fakes. Entry points:
 //!
-//! - [`devices`] — the `hidra devices` command.
+//! - [`devices`] — the `hidra devices` command (lists every present Device with
+//!   serial, firmware version, and its resolved live Channel).
 //! - [`set_dpi`] — the `hidra set-dpi <n>` command.
 //!
 //! # Addressing (r3 §2.3)
@@ -34,6 +40,7 @@ use hidpp::channel::HidppChannel;
 use hidpp::feature::adc_measurement::{AdcMeasurement, AdcMeasurementFeature};
 use hidpp::feature::adjustable_dpi::AdjustableDpiFeature;
 use hidpp::feature::battery_voltage::BatteryVoltageFeature;
+use hidpp::feature::device_information::DeviceInformationFeature;
 use hidpp::feature::unified_battery::UnifiedBatteryFeature;
 use hidpp::protocol::ProtocolVersion;
 use hidra_hidpp::AsyncHidChannel;
@@ -217,6 +224,9 @@ pub struct DeviceReport {
     pub wpid: u16,
     pub receiver: String,
     pub channel_node: String,
+    /// The firmware version (main application) read on the live Channel, if
+    /// readable (e.g. `MPM 27.00.B0016`).
+    pub firmware: Option<String>,
     pub battery: String,
     pub protocol: Option<ProtocolVersion>,
 }
@@ -284,10 +294,20 @@ pub async fn devices() -> anyhow::Result<Vec<DeviceReport>> {
             .unwrap_or(0);
         let chosen = indices[pos];
         let access = &candidates[chosen];
-        let battery = match winner.kind {
-            DeviceKind::G502X => read_unified_battery(access).await,
-            DeviceKind::G915 => read_voltage_battery(access).await,
-            DeviceKind::ProX => read_adc_battery(access).await,
+        // Firmware + battery are read on the *live* Channel. A Device with no
+        // live Channel (dormant everywhere) is reported as offline and not read
+        // (a dormant link would time out) — mirroring the tested core.
+        let (firmware, battery) = if winner.live {
+            (
+                read_firmware(access).await,
+                match winner.kind {
+                    DeviceKind::G502X => read_unified_battery(access).await,
+                    DeviceKind::G915 => read_voltage_battery(access).await,
+                    DeviceKind::ProX => read_adc_battery(access).await,
+                },
+            )
+        } else {
+            (None, String::from("(offline — no live Channel)"))
         };
         let node_path = access
             .dev_path
@@ -304,6 +324,7 @@ pub async fn devices() -> anyhow::Result<Vec<DeviceReport>> {
             wpid: winner.wpid,
             receiver: winner.receiver,
             channel_node,
+            firmware,
             battery,
             protocol: liveness[chosen],
         });
@@ -379,6 +400,31 @@ async fn read_adc_battery(access: &NodeAccess) -> String {
         }
         _ => "ADC MEASUREMENT 0x1F20: (read failed)".to_string(),
     }
+}
+
+/// Read the DEVICE FW VERSION (`0x0003`) main-application firmware on the node
+/// and format it for display (e.g. `MPM 27.00.B0016` for the G502 X).
+///
+/// The main application is firmware entity `0` (the responding entity); the
+/// prefix/number/revision/build fields are the wire's own fields, formatted the
+/// way the solaar dumps render them.
+async fn read_firmware(access: &NodeAccess) -> Option<String> {
+    let fw = access.feature::<DeviceInformationFeature>().await?;
+    let info = match tokio::time::timeout(READ_TIMEOUT, fw.get_device_info()).await {
+        Ok(Ok(info)) => info,
+        _ => return None,
+    };
+    if info.entity_count == 0 {
+        return None;
+    }
+    let entity = match tokio::time::timeout(READ_TIMEOUT, fw.get_fw_info(0)).await {
+        Ok(Ok(entity)) => entity,
+        _ => return None,
+    };
+    Some(format!(
+        "{} {:02}.{:02}.B{:04x}",
+        entity.firmware_prefix, entity.firmware_number, entity.revision, entity.build
+    ))
 }
 
 /// The `hidra set-dpi <n>` command body: write sensor 0's DPI on the live G502

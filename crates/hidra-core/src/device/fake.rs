@@ -27,6 +27,8 @@ use std::collections::HashMap;
 pub mod feature {
     /// ROOT (always present).
     pub const ROOT: u16 = 0x0000;
+    /// DEVICE FW VERSION (all managed Devices — firmware version 0x0003).
+    pub const FW_VERSION: u16 = 0x0003;
     /// ADJUSTABLE DPI (G502 X).
     pub const ADJUSTABLE_DPI: u16 = 0x2201;
     /// UNIFIED BATTERY (G502 X).
@@ -65,6 +67,9 @@ pub mod feature {
 pub mod register {
     /// ADJUSTABLE DPI (0x2201): register 0x00 = current DPI (2-byte LE).
     pub const DPI_CURRENT: u8 = 0x00;
+    /// DEVICE FW VERSION (0x0003): register 0x00 = the main-application firmware
+    /// version, as a NUL-padded ASCII string (`prefix number.revision.build`).
+    pub const FIRMWARE: u8 = 0x00;
     /// UNIFIED BATTERY (0x1004) / BATTERY VOLTAGE (0x1001): register 0x00.
     pub const BATTERY: u8 = 0x00;
     /// REPORT RATE (0x8060): register 0x00 = rate in ms.
@@ -88,13 +93,25 @@ pub struct FakeDevice {
     cells: HashMap<(u16, u8), Vec<u8>>,
 }
 
+/// A NUL-padded firmware-version byte cell, the shape a real HID++ read returns
+/// (ASCII `prefix number.revision.build` padded to a fixed width with NULs).
+fn firmware_cell(version: &str) -> Vec<u8> {
+    const WIDTH: usize = 16;
+    let mut bytes = version.as_bytes().to_vec();
+    bytes.resize(WIDTH, 0);
+    bytes
+}
+
 impl FakeDevice {
     /// Build a G502 X Plus fake seeded from the real solaar dump
     /// (serial `7C61EB01`, battery 86%, DPI saved 850 / current 2400, hires
-    /// wheel mult 8, report rate 1 ms).
+    /// wheel mult 8, report rate 1 ms, firmware `MPM 27.00.B0016`).
     #[must_use]
     pub fn g502x() -> Self {
         let mut cells = HashMap::new();
+        // DEVICE FW VERSION (0x0003) main application — the solaar dump:
+        // "Firmware: 0 MPM 27.00.B0016".
+        cells.insert((feature::FW_VERSION, register::FIRMWARE), firmware_cell("MPM 27.00.B0016"));
         cells.insert((feature::UNIFIED_BATTERY, register::BATTERY), vec![0x56, 0x00]); // 86 %
         cells.insert((feature::ADJUSTABLE_DPI, register::DPI_CURRENT), 2400u16.to_le_bytes().to_vec());
         cells.insert((feature::REPORT_RATE, register::REPORT_RATE), vec![0x01]); // 1 ms
@@ -109,10 +126,14 @@ impl FakeDevice {
     }
 
     /// Build a PRO X fake seeded from the real solaar dump
-    /// (USB `0aba`, 7 features, EQ 10×0, sidetone 0, battery 86 %/4032 mV).
+    /// (USB `0aba`, 7 features, EQ 10×0, sidetone 0, battery 86 %/4032 mV,
+    /// firmware `U1 12.01.B0203`).
     #[must_use]
     pub fn pro_x() -> Self {
         let mut cells = HashMap::new();
+        // DEVICE FW VERSION (0x0003) main application — the solaar dump:
+        // "Firmware: U1 12.01.B0203".
+        cells.insert((feature::FW_VERSION, register::FIRMWARE), firmware_cell("U1 12.01.B0203"));
         // 10-band EQ, all flat (the dump: {0:0 .. 9:0}).
         cells.insert((feature::EQUALIZER, 0x00), vec![0u8; 10]);
         cells.insert((feature::SIDETONE, 0x00), vec![0x00]); // sidetone 0
@@ -129,10 +150,13 @@ impl FakeDevice {
 
     /// Build a G915 fake seeded from the real solaar dump
     /// (USB `c33e`, WPID `407C`, battery 98 %/4160 mV, brightness 50,
-    /// report rate 1 ms).
+    /// report rate 1 ms, firmware `MPK 09.04.B0042`).
     #[must_use]
     pub fn g915() -> Self {
         let mut cells = HashMap::new();
+        // DEVICE FW VERSION (0x0003) main application — the solaar dump:
+        // "Firmware: MPK 09.04.B0042".
+        cells.insert((feature::FW_VERSION, register::FIRMWARE), firmware_cell("MPK 09.04.B0042"));
         cells.insert((feature::BATTERY_VOLTAGE, register::BATTERY), vec![0x62, 0x00]); // 98 %
         cells.insert((feature::BRIGHTNESS, register::BRIGHTNESS), vec![0x32]); // 50
         cells.insert((feature::REPORT_RATE, register::REPORT_RATE), vec![0x01]); // 1 ms
@@ -212,6 +236,31 @@ mod tests {
         assert_eq!(u16::from_le_bytes([dpi[0], dpi[1]]), 2400);
         // Report rate 1 ms.
         assert_eq!(d.read(feature::REPORT_RATE, register::REPORT_RATE).unwrap(), vec![0x01]);
+    }
+
+    #[test]
+    fn fixtures_report_their_dumped_firmware_version() {
+        // The firmware cell is a NUL-padded ASCII read; the engine's
+        // `format_firmware` trims the NULs. Assert the raw read carries the
+        // dumped main-application firmware for each managed Device.
+        use crate::detection::ids::format_firmware;
+        let mut g502x = FakeDevice::g502x();
+        let fw = g502x
+            .read(feature::FW_VERSION, register::FIRMWARE)
+            .unwrap();
+        assert_eq!(format_firmware(&fw).as_deref(), Some("MPM 27.00.B0016"));
+
+        let mut g915 = FakeDevice::g915();
+        let fw = g915
+            .read(feature::FW_VERSION, register::FIRMWARE)
+            .unwrap();
+        assert_eq!(format_firmware(&fw).as_deref(), Some("MPK 09.04.B0042"));
+
+        let mut pro_x = FakeDevice::pro_x();
+        let fw = pro_x
+            .read(feature::FW_VERSION, register::FIRMWARE)
+            .unwrap();
+        assert_eq!(format_firmware(&fw).as_deref(), Some("U1 12.01.B0203"));
     }
 
     #[test]

@@ -26,6 +26,14 @@
 SUBSYSTEM=="hidraw", ATTRS{idVendor}=="046d", TAG+="uaccess"
 SUBSYSTEM=="hidraw", KERNELS=="*:046D:*", TAG+="uaccess"
 
+# Detection tag (spec §4.1, research r3 §5.2): tag the G502 X's **child node**
+# by its **ancestor** HID (the WPID `0x4099`), independent of the Receiver it
+# sits under (c53a PowerPlay, c547 dongle, or any other). Both child nodes of a
+# dually-paired Device are tagged; the Core pings each and dedupes by serial
+# (r3 §5.3). Do NOT rely on `/dev/by-path` (ambiguous under one USB port) nor
+# on the Receiver's PID — the WPID ancestor is the only stable key.
+SUBSYSTEM=="hidraw", KERNELS=="0003:046D:4099*", TAG+="hidra_g502x"
+
 # uinput virtual device node — the reinjection side of host input capture.
 # `static_node=uinput` creates the node at boot even before any device is
 # plugged in, so the Core can open it without a trigger.
