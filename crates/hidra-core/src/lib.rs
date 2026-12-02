@@ -23,7 +23,7 @@
 pub mod config;
 pub mod db;
 pub mod device;
+pub mod detection;
 pub mod focus;
 pub mod input;
-pub mod poc;
 pub mod watchdog;

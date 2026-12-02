@@ -9,13 +9,17 @@ rootless: no setuid, no groups at runtime.
 G915 (keyboard) · G502 X Plus (mouse) · PRO X (headset)
 ```
 
-> **Status: T1 done · T2 PoC in progress** (spec #11). The workspace, CI, and
-> the Core's test seams + Config store are green in CI (T1, #12). The **T2 UBS
-> PoC** (#13) adds `hidra devices` / `hidra set-dpi` — the real-device read +
-> DPI write→read round-trip; its decisions are unit-tested in CI, and the
-> transport is proven on the host machine (the hardware gate). See
-> `docs/spec/hidra-spec.md` for the full design and `docs/adr/` for the
-> decisions; `CONTRIBUTING.md` for the host run sequence.
+> **Status: T1 · T2 PoC · T3 Detection engine done** (spec #11). The workspace,
+> CI, and the Core's test seams + Config store are green in CI (T1, #12). The
+> **T2 UBS PoC** (#13) added `hidra devices` / `hidra set-dpi` — the real-device
+> read + DPI write→read round-trip. **T3** (#14) promoted the PoC's pure
+> decisions into the **Detection & Channel engine** (`hidra-core::detection`):
+> it resolves each Device's live Channel by pinging, dedupes by serial, reads
+> firmware + battery, reacts to hot-plug (re-Activation hook for T4), and
+> detects competing HID++ managers. The engine's core is unit-tested against
+> in-memory `Device` fakes in CI; the real transport is proven on the host
+> (the hardware gate). See `docs/spec/hidra-spec.md` for the full design and
+> `docs/adr/` for the decisions; `CONTRIBUTING.md` for the host run sequence.
 
 ## The architecture in one line
 
@@ -72,17 +76,19 @@ cargo run -p hidra-core -- client list-profiles
 cargo run -p hidra-core -- client active-profile
 ```
 
-### The T2 PoC (real hardware — the device-layer gate)
+### The Detection & Channel engine (real hardware — the device-layer gate)
 
-`hidra devices` and `hidra set-dpi <n>` are the T2 PoC (#13): they enumerate
-the Logitech Devices, resolve each one's live Channel (the G502 X is paired to
-two Receivers — PowerPlay `c53a` **and** dongle `c547` — and the PoC dedupes
-by serial, keeping the Channel whose ping answers first), read the battery,
-and do a full DPI write→read round-trip. **CI never runs them** (no hidraw in
-a container) — their decisions are unit-tested in `hidra-core`, and the real
-transport is proven on the host. See
-[CONTRIBUTING.md](CONTRIBUTING.md) for the full command sequence and the
-expected `devices` / `set-dpi` output.
+`hidra devices`, `hidra set-dpi <n>` and `hidra managers` are the T3 Detection
+& Channel engine (built from the T2 PoC, #13): they enumerate the Logitech
+Devices, resolve each one's live Channel (the G502 X is paired to two
+Receivers — PowerPlay `c53a` **and** dongle `c547` — and the engine dedupes by
+serial, keeping the Channel whose ping answers), read the firmware version
+(`DEVICE FW VERSION 0x0003`) and battery, do a full DPI write→read round-trip,
+and report the competing HID++ managers (Solaar, Piper) that are running.
+**CI never runs them** (no hidraw in a container) — the detection core is
+unit-tested against in-memory `Device` fakes, and the real transport is proven
+on the host. See [CONTRIBUTING.md](CONTRIBUTING.md) for the full command
+sequence and the expected `devices` / `set-dpi` / `managers` output.
 
 - `HIDRA_CONFIG_ROOT=/path` points the Config store somewhere other than
   `~/.config/hidra` (useful for a scratch run).

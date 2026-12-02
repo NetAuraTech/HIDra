@@ -108,39 +108,45 @@ systemctl --user enable --now hidra-core
 loginctl enable-linger
 ```
 
-## T2 PoC — the hardware gate (real machine, not CI)
+## The Detection & Channel engine — the hardware gate (real machine, not CI)
 
-The T2 PoC is the device-layer proof (ticket #13): against the **real** G502 X
-Plus it enumerates the Devices, reads the battery, and does a full DPI
-write→read round-trip. It is the two `hidra` subcommands below. **CI never runs
-them** (a container has no hidraw); the PoC's *decisions* — WPID/PID
+The T3 Detection & Channel engine (ticket #14, promoted from the T2 PoC #13)
+is the device-layer gate: against the **real** G502 X Plus it enumerates the
+Devices, resolves each one's live Channel by pinging, dedupes by serial, reads
+the firmware version + battery, and does a full DPI write→read round-trip;
+`hidra managers` reports the competing HID++ managers running. **CI never runs
+them** (a container has no hidraw); the engine's *decisions* — WPID/PID
 recognition, Receiver resolution, serial dedupe, the live-Channel race, DPI
-range — are unit-tested in `hidra-core` so a logic regression is caught before
-the hardware gate. The real transport path (`hidra-hidpp` → `openlogi-hidpp`)
-is exercised only here, on the host, once the udev rule from the section above
-is installed.
+range, the re-Activation diff — are unit-tested in `hidra-core::detection`
+against in-memory `Device` fakes, so a logic regression is caught before the
+hardware gate. The real transport path (`hidra-hidpp` → `openlogi-hidpp`) is
+exercised only here, on the host, once the udev rule from the section above is
+installed.
 
 ```sh
-cargo run -p hidra-core -- devices        # enumerate + battery + live channel
+cargo run -p hidra-core -- devices        # enumerate + firmware + battery + live channel
 cargo run -p hidra-core -- set-dpi 2400   # write DPI, read it back
 cargo run -p hidra-core -- set-dpi 850    # round-trip back down
+cargo run -p hidra-core -- managers       # competing HID++ managers (Solaar / Piper)
 ```
 
 **Expected `hidra devices` output** (mouse on the PowerPlay pad). The G502 X is
 paired to **two** Receivers — its dongle `c547` **and** the PowerPlay `c53a` —
-so it appears as **two child nodes with the same serial**; the PoC dedupes by
-serial and keeps the **live** Channel (the one whose ping answers first). With
+so it appears as **two child nodes with the same serial**; the engine dedupes
+by serial and keeps the **live** Channel (the one whose ping answers). With
 the mouse on the pad the live Receiver is the PowerPlay:
 
 ```text
 G502 X   HID++ 4.2
   serial   : 7C61EB01
   wpid/pid : 0x4099
+  firmware : MPM 27.00.B0016
   channel  : PowerPlay (c53a) · slot 1 (hidraw15)
   battery  : UNIFIED BATTERY 0x1004: 86%  (raw: level=0x04 status=0x00) — good/discharging
 PRO X    HID++ 4.2
   serial   : 046D0ABA
   wpid/pid : 0x0aba
+  firmware : U1 12.01.B0203
   channel  : wired (direct)
   battery  : ADC MEASUREMENT 0x1F20: 4032 mV
 ```
