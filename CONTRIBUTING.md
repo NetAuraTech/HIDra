@@ -107,3 +107,64 @@ systemctl --user daemon-reload
 systemctl --user enable --now hidra-core
 loginctl enable-linger
 ```
+
+## T2 PoC — the hardware gate (real machine, not CI)
+
+The T2 PoC is the device-layer proof (ticket #13): against the **real** G502 X
+Plus it enumerates the Devices, reads the battery, and does a full DPI
+write→read round-trip. It is the two `hidra` subcommands below. **CI never runs
+them** (a container has no hidraw); the PoC's *decisions* — WPID/PID
+recognition, Receiver resolution, serial dedupe, the live-Channel race, DPI
+range — are unit-tested in `hidra-core` so a logic regression is caught before
+the hardware gate. The real transport path (`hidra-hidpp` → `openlogi-hidpp`)
+is exercised only here, on the host, once the udev rule from the section above
+is installed.
+
+```sh
+cargo run -p hidra-core -- devices        # enumerate + battery + live channel
+cargo run -p hidra-core -- set-dpi 2400   # write DPI, read it back
+cargo run -p hidra-core -- set-dpi 850    # round-trip back down
+```
+
+**Expected `hidra devices` output** (mouse on the PowerPlay pad). The G502 X is
+paired to **two** Receivers — its dongle `c547` **and** the PowerPlay `c53a` —
+so it appears as **two child nodes with the same serial**; the PoC dedupes by
+serial and keeps the **live** Channel (the one whose ping answers first). With
+the mouse on the pad the live Receiver is the PowerPlay:
+
+```text
+G502 X   HID++ 4.2
+  serial   : 7C61EB01
+  wpid/pid : 0x4099
+  channel  : PowerPlay (c53a) · slot 1 (hidraw15)
+  battery  : UNIFIED BATTERY 0x1004: 86%  (raw: level=0x04 status=0x00) — good/discharging
+PRO X    HID++ 4.2
+  serial   : 046D0ABA
+  wpid/pid : 0x0aba
+  channel  : wired (direct)
+  battery  : ADC MEASUREMENT 0x1F20: 4032 mV
+```
+
+(The G502 X's battery value is printed **as-is** from the UNIFIED BATTERY
+`0x1004` feature — the charge percent, level byte and status byte it reports —
+not an invented percentage. If the mouse were on its dongle instead, the
+`channel` line would read `dongle (c547) · slot 1`.)
+
+**The round-trip proof** — `set-dpi` writes the value on the live G502 X
+Channel (feature `0x2201`, V2 — the X/Y sensitivity register) and re-reads it;
+the value must come back unchanged. `850 → 2400 → 850` is the proof:
+
+```text
+$ cargo run -p hidra-core -- set-dpi 2400
+wrote    : 2400
+read back: 2400
+round-trip OK (2400 -> 2400)
+$ cargo run -p hidra-core -- set-dpi 850
+wrote    : 850
+read back: 850
+round-trip OK (850 -> 850)
+```
+
+If the round-trip does **not** pass, that is the gate failing — stop and report
+(do not proceed to T3+). DPI is validated to the G502 X's supported span
+`400..=25600`; a value outside it is rejected before anything is written.

@@ -26,6 +26,13 @@ thiserror.workspace = true
 evdev.workspace = true
 futures.workspace = true
 libc = "0.2"
+# The real HID++ transport (the PoC's actual path) — `hidra-hidpp` bridges
+# `async-hid` (hidraw) onto `openlogi-hidpp`'s channel. `async-hid` is named
+# directly because enumeration yields its `Device`/`DeviceId` types, and
+# `openlogi-hidpp` (lib name `hidpp`) for its protocol types.
+hidra-hidpp = { path = "../hidra-hidpp" }
+async-hid.workspace = true
+openlogi-hidpp.workspace = true
 
 [dev-dependencies]
 hidra-ui = { path = "../hidra-ui" }
