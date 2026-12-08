@@ -11,9 +11,17 @@
 //! v1 reference surface (ticket #15): the mouse DPI push — the path T3 already
 //! proved on hardware via `hidra set-dpi`. The per-feature surface of T5–T10
 //! extends [`push_profile`] as their transport writes land.
+//!
+//! Ticket #17 adds the **device-side remap re-arm**: the G915's G-key divert
+//! and the G502 X's Button-Spy mapping / host mode all reset on every
+//! re-enumeration, so every Activation re-pushes them (the engines are
+//! [`crate::remap`]; this is the transport half that writes them on the live
+//! nodes).
 
 use crate::config::Profile;
 use crate::detection::transport;
+use crate::remap::rearm::{RearmPush, rearm_pushes};
+use crate::remap::{real, spy};
 
 /// Push the active Profile's values to the present Devices over the real
 /// transport, best-effort per Device. Returns a human-readable summary of what
@@ -42,7 +50,52 @@ pub async fn push_profile(profile: &Profile) -> Vec<String> {
             summary.push(format!("G502 X: DPI push skipped ({e})"));
         }
     }
+    // The device-side remaps (ticket #17): re-arm the G502 X's Button-Spy
+    // state and the G915's G-key divert on their live nodes. Both reset on
+    // every re-enumeration, so this re-push is unconditional (the engines
+    // decide *whether* a Device owes any push; the transport performs it).
+    if let Ok(node) = transport::find_live_node(0x4099).await {
+        let pushes = rearm_pushes(crate::device::DeviceKind::G502X, profile);
+        match real::rearm_node(&node, &pushes).await {
+            Ok(()) if !pushes.is_empty() => {
+                summary.push(format!(
+                    "G502 X: device-side remap re-armed ({} push(es): spy start, mapping{}, host mode)",
+                    pushes.len(),
+                    if profile.g502_x.spy_host_mode { ", " } else { "" }
+                ));
+            }
+            Ok(()) => {} // nothing owed
+            Err(e) => summary.push(format!("G502 X: device-side remap re-arm skipped ({e})")),
+        }
+    }
+    if let Ok(node) = transport::find_live_node(0xc33e).await {
+        let pushes = rearm_pushes(crate::device::DeviceKind::G915, profile);
+        match real::rearm_node(&node, &pushes).await {
+            Ok(()) if !pushes.is_empty() => {
+                summary.push(format!(
+                    "G915: G-key divert re-armed ({} push(es))",
+                    pushes.len()
+                ));
+            }
+            Ok(()) => {} // nothing owed
+            Err(e) => summary.push(format!("G915: G-key divert re-arm skipped ({e})")),
+        }
+    }
     summary
+}
+
+/// The re-arm pushes owed by one Device kind (re-exported for the CLI's
+/// listings — the same set [`push_profile`] writes).
+#[must_use]
+pub fn device_side_pushes(kind: crate::device::DeviceKind, profile: &Profile) -> Vec<RearmPush> {
+    rearm_pushes(kind, profile)
+}
+
+/// The spy push set of the active Profile (the CLI's `hidra button list`
+/// shows the device-side mapping this produces).
+#[must_use]
+pub fn spy_push_summary(profile: &Profile) -> spy::SpyPush {
+    spy::spy_push(&profile.g502_x)
 }
 
 #[cfg(test)]

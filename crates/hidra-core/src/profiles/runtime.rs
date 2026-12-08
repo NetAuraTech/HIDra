@@ -21,6 +21,7 @@ use std::sync::Arc;
 use crate::config::Profile;
 use crate::detection::DetectedDevice;
 use crate::device::{Device, DeviceKind};
+use crate::remap::rearm::rearm_device_side;
 
 use super::activate::{Activate, ActivationOutcome};
 use super::history::WriteHistory;
@@ -122,7 +123,25 @@ impl ActivationRuntime {
             self.devices.iter_mut().map(|b| b.as_mut()).collect(),
             self.history.clone(),
         );
-        engine.run(profile)
+        let outcome = engine.run(profile);
+        // The device-side remaps (ticket #17): the G-key divert, the
+        // Button-Spy mapping and the host mode all **reset on every
+        // re-enumeration**, so every re-Activation re-pushes them — the
+        // divert unconditionally (its state cannot be read back), the spy
+        // mapping and the mode after a replug. Best-effort per Device, like
+        // the profile push itself.
+        let rearm = rearm_device_side(
+            &mut self
+                .devices
+                .iter_mut()
+                .map(|b| b.as_mut())
+                .collect::<Vec<_>>(),
+            profile,
+        );
+        for (kind, error) in &rearm.failures {
+            eprintln!("hidra-core: device-side re-arm skipped for {kind} ({error})");
+        }
+        outcome
     }
 }
 
@@ -329,6 +348,94 @@ mod tests {
             u16::from_le_bytes([bytes[0], bytes[1]]),
             6400,
             "the hot-plug re-Activation pushed the active Profile's DPI"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reactivation_re_pushes_the_device_side_remaps_after_a_reenumeration() {
+        // Ticket #17: the G-key divert, the Button-Spy mapping and the host
+        // mode all reset on every re-enumeration, so a re-Activation (the
+        // hot-plug path) must re-push them — observable on the fake's cells.
+        let root = tmp_root("rearm");
+        let manager = ProfileManager::open(&root);
+        manager.create("Remap").unwrap();
+        manager.set_active("remap").unwrap();
+        {
+            let mut p = manager.store().load_profile("remap").unwrap();
+            // A G-key binding (the G915 owes its divert) and a learned spy
+            // slot map + firmware binding + host mode (the G502 X owes its
+            // spy start + mapping + mode).
+            p.g915.gkey_mappings.push(crate::config::Mapping {
+                input: crate::config::MappingInput::Button(1), // G1
+                action: crate::config::MappingAction::Key { code: 48 },
+            });
+            p.g502_x.slot_map.insert(5, 275);
+            p.g502_x.firmware_map.push(crate::config::Mapping {
+                input: crate::config::MappingInput::Button(5),
+                action: crate::config::MappingAction::Key { code: 48 },
+            });
+            p.g502_x.spy_host_mode = true;
+            manager.store().save_profile(&p).unwrap();
+        }
+        drop(manager);
+
+        // The present Devices: a G915 and a G502 X.
+        let g915 = FakeDevice::g915();
+        let g502 = FakeDevice::g502x();
+        let mut rt = ActivationRuntime::new(&root, vec![Box::new(g915), Box::new(g502)]);
+        let outcome = rt.activate_on_startup();
+        assert!(outcome.all_succeeded());
+
+        // Re-read the device-side cells through the runtime's Devices.
+        let g915 = rt.devices[0].as_mut();
+        assert_eq!(
+            g915.read(0x8010, 0x20).unwrap(),
+            vec![0x01],
+            "the G-key divert was re-pushed (0x8010 fn 0x20 = 1)"
+        );
+        let g502 = rt.devices[1].as_mut();
+        assert_eq!(
+            g502.read(0x8110, 0x01).unwrap(),
+            Vec::<u8>::new(),
+            "the spy was started (0x8110 fn 0x01)"
+        );
+        assert_eq!(
+            g502.read(0x8110, 0x04).unwrap(),
+            vec![0, 0, 0, 0, 4],
+            "the spy mapping was re-pushed (slot 5 → HID button 4)"
+        );
+        assert_eq!(
+            g502.read(0x8100, 0x10).unwrap(),
+            vec![0x02],
+            "host mode was re-pushed (0x8100 fn 0x10 = 2)"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_profile_without_device_side_remaps_pushes_nothing_extra() {
+        // The default Profile binds no G-key and learned no slot: the
+        // re-Activation performs the plain DPI/brightness pushes only — the
+        // divert / spy cells stay untouched.
+        let root = tmp_root("norearm");
+        // The manager seeds the store (the default Profile is active); the
+        // runtime reads it back.
+        let _manager = ProfileManager::open(&root);
+        let g915 = FakeDevice::g915();
+        let g502 = FakeDevice::g502x();
+        let mut rt = ActivationRuntime::new(&root, vec![Box::new(g915), Box::new(g502)]);
+        let outcome = rt.activate_on_startup();
+        assert!(outcome.all_succeeded());
+        let g915 = rt.devices[0].as_mut();
+        assert!(
+            g915.read(0x8010, 0x20).is_err(),
+            "no divert write without a G-key binding"
+        );
+        let g502 = rt.devices[1].as_mut();
+        assert!(
+            g502.read(0x8110, 0x04).is_err(),
+            "no spy mapping write without a learned slot map"
         );
         let _ = std::fs::remove_dir_all(&root);
     }
