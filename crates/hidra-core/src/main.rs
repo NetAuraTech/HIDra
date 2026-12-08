@@ -979,12 +979,53 @@ async fn discover() -> anyhow::Result<()> {
     // The live G502 X node + its spy stream (the stream owns the feature —
     // its listener guard — for as long as this flow runs).
     let node = find_live_g502x_node().await?;
-    let stream = remap::real::discover_slots(&node)
+    let mut stream = remap::real::discover_slots(&node)
         .await
         .map_err(anyhow::Error::msg)?;
     println!("Button-Spy started — press one firmware button at a time.");
     println!("(each press is reported as one held-slot mask; Ctrl-C to stop)");
 
+    // The flow result is carried out of the loop and the spy is stopped on
+    // **every** exit path (success, timeout, closed stream, bad input, or
+    // Ctrl-C) — the spy must never outlive the discovery session, or the
+    // mouse's buttons stay silenced (the hardware incident). Ctrl-C is
+    // caught by the signal arm below and carried out as a flow error, so the
+    // stop write runs before the process ends.
+    let result = tokio::select! {
+        result = run_discovery(&mut stream) => result,
+        _ = tokio::signal::ctrl_c() => {
+            println!();
+            Err(anyhow::anyhow!("interrupted by Ctrl-C"))
+        }
+    };
+    let stopped = stream.stop().await;
+    match (result, stopped) {
+        (Ok(()), Ok(())) => {
+            println!("Button-Spy stopped — the mouse reports its buttons normally again.");
+        }
+        (Ok(()), Err(e)) => {
+            // The flow succeeded but the stop write failed: warn loudly — a
+            // spy left active silences the mouse until the next replug.
+            eprintln!(
+                "hidra discover: WARNING — the flow ended but the spy could not be stopped: {e}"
+            );
+            eprintln!(
+                "  the mouse may not report its buttons normally — replug it, then run an explicit stop"
+            );
+        }
+        (result, _) => {
+            // The flow failed; report it (the spy was already stopped above).
+            return result;
+        }
+    }
+    Ok(())
+}
+
+/// The discovery read loop: feeds the spy's held-slot masks into the pure
+/// [`DiscoverSession`] engine and persists every learned slot. Returns the
+/// flow's result; the spy stop is the caller's job (every exit path stops it).
+async fn run_discovery(stream: &mut remap::real::DiscoverStream) -> anyhow::Result<()> {
+    let manager = ProfileManager::open(config_root());
     let mut session = DiscoverSession::new();
     let mut last_mask = 0u16;
     loop {

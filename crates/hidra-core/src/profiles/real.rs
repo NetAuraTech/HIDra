@@ -50,18 +50,27 @@ pub async fn push_profile(profile: &Profile) -> Vec<String> {
             summary.push(format!("G502 X: DPI push skipped ({e})"));
         }
     }
-    // The device-side remaps (ticket #17): re-arm the G502 X's Button-Spy
-    // state and the G915's G-key divert on their live nodes. Both reset on
-    // every re-enumeration, so this re-push is unconditional (the engines
-    // decide *whether* a Device owes any push; the transport performs it).
+    // The device-side remaps (ticket #17): re-arm the G915's G-key divert and
+    // — only when a spy mapping was learned — the G502 X's mapping / host mode
+    // on their live nodes. The divert resets on every re-enumeration, so that
+    // push is unconditional; the mouse pushes are gated by the engine (never a
+    // spy start — the Button-Spy is a discovery-session mechanism only, and a
+    // standing spy start silenced the mouse's clicks: the hardware incident).
     if let Ok(node) = transport::find_live_node(0x4099).await {
         let pushes = rearm_pushes(crate::device::DeviceKind::G502X, profile);
         match real::rearm_node(&node, &pushes).await {
             Ok(()) if !pushes.is_empty() => {
+                let mut parts = Vec::new();
+                if pushes.iter().any(|p| matches!(p, RearmPush::SpyMapping(_))) {
+                    parts.push("mapping");
+                }
+                if pushes.iter().any(|p| matches!(p, RearmPush::SpyHostMode)) {
+                    parts.push("host mode");
+                }
                 summary.push(format!(
-                    "G502 X: device-side remap re-armed ({} push(es): spy start, mapping{}, host mode)",
+                    "G502 X: device-side remap re-armed ({} push(es): {})",
                     pushes.len(),
-                    if profile.g502_x.spy_host_mode { ", " } else { "" }
+                    parts.join(", ")
                 ));
             }
             Ok(()) => {} // nothing owed

@@ -83,25 +83,21 @@ pub async fn onboard_profiles(node: &NodeAccess) -> Option<Arc<OnboardProfilesFe
 }
 
 /// Re-arm one Device's device-side remaps over the real transport: the owed
-/// pushes (divert / spy start / spy mapping / host mode) written on the node's
-/// live Channel.
+/// pushes (divert / spy mapping / host mode) written on the node's live
+/// Channel.
 ///
 /// The divert write rides the raw `send_v20` path (no typed `0x8010`
-/// feature); the spy and the mode write use the typed features. Every write
-/// is **unconditional** — all three pieces of state reset on re-enumeration
-/// (research r1-A §1.2, r2 §2.3), and the divert state cannot be read back.
+/// feature); the spy mapping and the mode write use the typed features. The
+/// divert write is **unconditional** — the divert state resets on every
+/// re-enumeration (research r1-A §1.2, r2 §2.3) and cannot be read back; the
+/// spy pushes are only ever owed when a mapping was learned (the engine
+/// decides, [`super::rearm::rearm_pushes`]). There is **no spy-start push**:
+/// starting the Button-Spy while the mouse is a standing input device silences
+/// its clicks (the hardware incident — see the `rearm` module docs).
 pub async fn rearm_node(node: &NodeAccess, pushes: &[RearmPush]) -> Result<(), String> {
     for push in pushes {
         match push {
             RearmPush::GkeyDivert => write_gkey_divert(node, DIVERT_ON).await?,
-            RearmPush::SpyStart => {
-                let spy = button_spy(node)
-                    .await
-                    .ok_or_else(|| format!("BUTTON SPY {FEATURE_BUTTON_SPY:#06x} not present"))?;
-                spy.start_spy()
-                    .await
-                    .map_err(|e| format!("spy start failed: {e}"))?;
-            }
             RearmPush::SpyMapping(mapping) => {
                 let spy = button_spy(node)
                     .await
@@ -138,6 +134,10 @@ pub struct DiscoverStream {
     /// Keeps the listener guard (and the feature's cache entry) alive for as
     /// long as `events` is usable. Field name marks it as a lifetime anchor.
     _spy: Arc<MouseButtonSpyFeature>,
+    /// Whether the flow has already stopped the spy on the device (the
+    /// device-side stop is what keeps the mouse's buttons working after the
+    /// flow — see [`Self::stop`]).
+    stopped: bool,
 }
 
 impl DiscoverStream {
@@ -145,6 +145,26 @@ impl DiscoverStream {
     /// [`async_channel::Receiver::recv`]: errors once every sender is gone).
     pub fn recv(&self) -> async_channel::Recv<'_, MouseButtonSpyEvent> {
         self.events.recv()
+    }
+
+    /// Stop the spy on the device (`0x8110` fn `0x02`), so the mouse reports
+    /// its buttons normally again the moment the discovery flow ends.
+    ///
+    /// The standing re-arm never starts the spy, but this flow does — and a
+    /// Button-Spy left active silences the mouse's clicks (the hardware
+    /// incident). Every flow exit (success, error, Ctrl-C) must therefore
+    /// call this before the stream drops; it is idempotent (a second call is
+    /// a no-op), and dropping the stream without stopping leaves the device
+    /// in spy mode until the next replug.
+    pub async fn stop(&mut self) -> Result<(), String> {
+        if self.stopped {
+            return Ok(());
+        }
+        self.stopped = true;
+        self._spy
+            .stop_spy()
+            .await
+            .map_err(|e| format!("spy stop failed: {e}"))
     }
 }
 
@@ -155,7 +175,9 @@ impl DiscoverStream {
 /// Returns the live spy event stream (a [`DiscoverStream`] that keeps the
 /// feature — and thus its listener guard — alive); the interactive prompts
 /// live in the CLI (`hidra discover`), which feeds each mask into the pure
-/// engine.
+/// engine. The caller **must** call [`DiscoverStream::stop`] when the flow
+/// ends (success, error, or Ctrl-C): the spy started here is the only place
+/// the spy ever runs, and leaving it active silences the mouse's clicks.
 ///
 /// # Why the stream owns the feature
 ///
@@ -177,6 +199,7 @@ pub async fn discover_slots(node: &NodeAccess) -> Result<DiscoverStream, String>
     Ok(DiscoverStream {
         events: spy.listen(),
         _spy: spy,
+        stopped: false,
     })
 }
 
