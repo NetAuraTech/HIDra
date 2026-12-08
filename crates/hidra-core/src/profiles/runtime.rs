@@ -361,9 +361,12 @@ mod tests {
 
     #[test]
     fn reactivation_re_pushes_the_device_side_remaps_after_a_reenumeration() {
-        // Ticket #17: the G-key divert, the Button-Spy mapping and the host
-        // mode all reset on every re-enumeration, so a re-Activation (the
-        // hot-plug path) must re-push them — observable on the fake's cells.
+        // Ticket #17: the G-key divert and the learned Button-Spy mapping
+        // reset on every re-enumeration, so a re-Activation (the hot-plug
+        // path) must re-push them — observable on the fake's cells. The
+        // standing re-arm must **never** start the Button-Spy (the hardware
+        // incident: an active spy silences the mouse's clicks), so the fn
+        // 0x01 register stays untouched even with a learned slot map.
         let root = tmp_root("rearm");
         let manager = ProfileManager::open(&root);
         manager.create("Remap").unwrap();
@@ -372,7 +375,7 @@ mod tests {
             let mut p = manager.store().load_profile("remap").unwrap();
             // A G-key binding (the G915 owes its divert) and a learned spy
             // slot map + firmware binding + host mode (the G502 X owes its
-            // spy start + mapping + mode).
+            // mapping re-push + mode — but no spy start).
             p.g915.gkey_mappings.push(crate::config::Mapping {
                 input: crate::config::MappingInput::Button(1), // G1
                 action: crate::config::MappingAction::Key { code: 48 },
@@ -402,20 +405,21 @@ mod tests {
             "the G-key divert was re-pushed (0x8010 fn 0x20 = 1)"
         );
         let g502 = rt.devices[1].as_mut();
-        assert_eq!(
-            g502.read(0x8110, 0x01).unwrap(),
-            Vec::<u8>::new(),
-            "the spy was started (0x8110 fn 0x01)"
+        assert!(
+            g502.read(0x8110, 0x01).is_err(),
+            "the standing re-Activation never starts the spy (no 0x8110 fn 0x01 write) — \
+             an active Button-Spy silences the mouse's clicks (hardware incident)"
         );
         assert_eq!(
             g502.read(0x8110, 0x04).unwrap(),
             vec![0, 0, 0, 0, 4],
-            "the spy mapping was re-pushed (slot 5 → HID button 4)"
+            "the learned spy mapping was re-pushed (slot 5 → HID button 4)"
         );
         assert_eq!(
             g502.read(0x8100, 0x10).unwrap(),
             vec![0x02],
-            "host mode was re-pushed (0x8100 fn 0x10 = 2)"
+            "host mode was re-pushed (0x8100 fn 0x10 = 2) — explicitly configured, \
+             with a learned mapping for it to apply"
         );
         let _ = std::fs::remove_dir_all(&root);
     }
