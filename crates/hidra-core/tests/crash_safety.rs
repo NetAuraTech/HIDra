@@ -118,8 +118,11 @@ fn hold_grab_and_block() {
         return;
     }
     let _device = make_virtual_device("hidra-grab-probe");
-    let node = wait_for(Duration::from_secs(5), || event_node_of("hidra-grab-probe"))
-        .expect("the virtual device's event node appears");
+    let node = wait_for(Duration::from_secs(5), || event_node_of("hidra-grab-probe")).expect(
+        "the virtual device's event node appears \
+             (if it does not, the user cannot open event nodes — run as a user \
+             in the `input` group)",
+    );
     let mut device = Device::open(&node).expect("open the event node");
     device.grab().expect("EVIOCGRAB(1)");
     // Report the grabbed node to the parent, then hold it until killed.
@@ -127,6 +130,23 @@ fn hold_grab_and_block() {
     loop {
         std::thread::sleep(Duration::from_millis(100));
     }
+}
+
+/// Whether a **synthetic uinput device's** event node would be openable by
+/// this process. The node is created by devtmpfs/udev as `root:input` with
+/// no uaccess ACL (a virtual input device has no logind seat), so on a host
+/// where the user is not in the `input` group the node exists but cannot be
+/// opened — even though the HIDra udev rule makes the *physical* Logitech
+/// nodes openable. The production path never re-opens its own uinput node
+/// (the held fd is enough to inject), so this only limits the test: degrade
+/// to a loud skip in that case (same spirit as the `/dev/uinput` check).
+fn synthetic_event_node_openable() -> bool {
+    let _device = make_virtual_device("hidra-crash-safety-probe");
+    wait_for(Duration::from_secs(3), || {
+        event_node_of("hidra-crash-safety-probe")
+    })
+    .map(|node| Device::open(&node).is_ok())
+    .unwrap_or(false)
 }
 
 #[test]
@@ -141,6 +161,17 @@ fn grab_is_released_when_the_grabbing_process_is_killed() {
         );
         return;
     }
+    if !synthetic_event_node_openable() {
+        eprintln!(
+            "SKIP (loud): /dev/uinput is writable but no /dev/input/event* node \
+             is openable by this user — the synthetic device's node is created \
+             root:input with no uaccess ACL (a virtual input device has no logind \
+             seat). Run this test as a user in the `input` group, or on hardware \
+             with HIDRA_TEST_EVENT_NODE, to prove the grab-release-on-process-death \
+             guarantee (ADR-0002, r1-B §2.1)."
+        );
+        return;
+    }
 
     // 1. Spawn the helper: it creates a synthetic device, grabs its event
     //    node, and blocks.
@@ -149,7 +180,9 @@ fn grab_is_released_when_the_grabbing_process_is_killed() {
         .args(["--ignored", "--exact", "hold_grab_and_block", "--nocapture"])
         .env("HIDRA_GRAB_PROBE", "1")
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        // The helper's stderr is kept (not nulled) so a panic in the helper
+        // is diagnosable instead of being swallowed.
+        .stderr(Stdio::piped())
         .spawn()
         .expect("spawn the grab helper");
 
@@ -175,9 +208,20 @@ fn grab_is_released_when_the_grabbing_process_is_killed() {
         }
     });
     let Some(node) = grabbed else {
+        let mut helper_msg = String::new();
+        if let Some(mut err) = child.stderr.take() {
+            let _ = err.read_to_string(&mut helper_msg);
+        }
         let _ = child.kill();
         let _ = child.wait();
-        panic!("the grab helper never reported a grabbed node");
+        panic!(
+            "the grab helper never reported a grabbed node (helper stderr: {})",
+            if helper_msg.trim().is_empty() {
+                "<empty>".to_string()
+            } else {
+                helper_msg
+            }
+        );
     };
     let node = std::path::Path::new(&node);
 
