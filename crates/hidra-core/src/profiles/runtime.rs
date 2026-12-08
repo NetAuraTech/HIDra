@@ -61,6 +61,13 @@ impl ActivationRuntime {
         self.devices.iter().map(|d| d.kind()).collect()
     }
 
+    /// The present Devices (mutable view — the integration tests re-read a
+    /// pushed value through them; the runtime remains the only writer).
+    #[must_use]
+    pub fn devices_mut(&mut self) -> &mut [Box<dyn Device>] {
+        &mut self.devices
+    }
+
     /// **Startup trigger**: re-run Activation on the active Profile against
     /// the present Devices. Called once when the Core starts (the active
     /// Profile is read from the Config store — it survives the restart).

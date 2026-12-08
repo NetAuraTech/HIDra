@@ -41,6 +41,11 @@ pub struct ProfileInfo {
 /// Methods (the seam every later UI ticket builds on):
 /// - [`Self::list_profiles`] — every Profile, flagged default/active.
 /// - [`Self::get_active_profile`] — the id of the active Profile.
+/// - [`Self::get_per_app_state`] — the per-app switching state (ticket #18,
+///   ADR-0003): `(live, install_hint)` — the Profiles tab's "extension
+///   required" banner + install button read it.
+/// - [`Self::get_focused_app`] — the last focused WM_CLASS the Core's focus
+///   task saw (`""` before the first focus event).
 #[zbus::proxy(
     interface = "net.netauratech.hidra1",
     default_service = "net.netauratech.hidra1",
@@ -49,6 +54,8 @@ pub struct ProfileInfo {
 pub trait Hidra1 {
     fn list_profiles(&self) -> zbus::Result<Vec<ProfileInfo>>;
     fn get_active_profile(&self) -> zbus::Result<String>;
+    fn get_per_app_state(&self) -> zbus::Result<(bool, String)>;
+    fn get_focused_app(&self) -> zbus::Result<String>;
 }
 
 #[cfg(test)]

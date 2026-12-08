@@ -33,6 +33,12 @@
 //!   — edit the active Profile's G-key remap table (device-side divert).
 //! - `button set <slot> <action>` / `button list` / `button remove <slot>` —
 //!   edit the active Profile's Firmware Button (Button-Spy) remap table.
+//! - `extension status` — report the bundled GNOME extension's install state
+//!   (version in the global config vs the bundled artifact, presence on disk,
+//!   Shell reachability) and the per-app switching state.
+//! - `extension install` — (re-)install the bundled artifact now (the
+//!   first-launch auto-install's manual affordance) and best-effort enable it
+//!   in the running Shell.
 //!
 //! These hardware commands open real hidraw nodes and are not run in CI.
 //!
@@ -51,10 +57,12 @@
 //! cargo run -p hidra-core -- discover           # T6 guided Button-Spy discovery
 //! cargo run -p hidra-core -- gkey set G2 key 48 # T6 G-key divert remap
 //! cargo run -p hidra-core -- button set 5 key 48 # T6 Firmware Button remap
+//! cargo run -p hidra-core -- extension status   # T7 focus extension state
 //! ```
 
 use std::path::PathBuf;
 
+use futures::StreamExt as _;
 use hidpp::protocol::ProtocolVersion;
 use hidra_core::capture::CaptureSession;
 use hidra_core::config::{
@@ -63,6 +71,7 @@ use hidra_core::config::{
 use hidra_core::db::{self, CoreApi};
 use hidra_core::detection::{self, transport};
 use hidra_core::input::UinputChannel;
+use hidra_core::profiles::ActivationRuntime as ProfileRuntime;
 use hidra_core::profiles::{ProfileManager, real};
 use hidra_core::remap::{
     self, DiscoverSession, GKeyValue, apply_button_mapping, apply_gkey_mapping, discovery_needed,
@@ -160,9 +169,12 @@ async fn main() -> anyhow::Result<()> {
             args.get(2).map(String::as_str),
             args.get(3).map(String::as_str),
         ),
+        // T7 — focus: the bundled GNOME extension + per-app Activation
+        // (ticket #18):
+        Some("extension") => extension(args.get(1).map(String::as_str)).await,
         Some("run") | None => run().await,
         Some(other) => anyhow::bail!(
-            "unknown subcommand {other:?} (use `run`, `client <list-profiles|active-profile>`, `devices`, `set-dpi <n>`, `managers`, `profiles <create|list|set-default|delete>`, `profile <use|set-dpi>`, `capture`, `mapping <set|list|remove>`, `macro <add|list|run>`, `discover`, `gkey <set|list|remove>`, or `button <set|list|remove>`)"
+            "unknown subcommand {other:?} (use `run`, `client <list-profiles|active-profile>`, `devices`, `set-dpi <n>`, `managers`, `profiles <create|list|set-default|delete>`, `profile <use|set-dpi>`, `capture`, `mapping <set|list|remove>`, `macro <add|list|run>`, `discover`, `gkey <set|list|remove>`, `button <set|list|remove>`, or `extension <status|install>`)"
         ),
     }
 }
@@ -279,7 +291,6 @@ async fn run() -> anyhow::Result<()> {
         .map(PathBuf::from)
         .unwrap_or_else(|_| default_root());
     let root_display = root.display().to_string();
-    let api = CoreApi::new(root.clone());
 
     // Startup Activation (ticket #15): re-push the active Profile (persisted
     // in the Config store — it survives the restart) to the present Devices.
@@ -302,6 +313,28 @@ async fn run() -> anyhow::Result<()> {
         }
     }
 
+    // Focus (ticket #18, ADR-0003): first-launch extension auto-install, then
+    // the app-switch loop over the D-Bus focus backend. Everything here
+    // degrades: a missing extension / no session bus leaves per-app switching
+    // off (the Default Profile stays active) and the UI-visible state reports
+    // "extension required" with its install hint — the Core never crashes.
+    let focus_state: hidra_core::focus::SharedFocusState =
+        std::sync::Arc::new(hidra_core::focus::FocusState::default());
+    let focus_runtime = std::sync::Arc::new(std::sync::Mutex::new(ProfileRuntime::new(
+        root.clone(),
+        Vec::new(),
+    )));
+    // The API is built first so the focus task can move its per-app state
+    // (the UI reads it through `GetPerAppState`).
+    let api = CoreApi::with_focus_state(root.clone(), std::sync::Arc::clone(&focus_state));
+    let per_app = api.per_app_state();
+    spawn_focus_task(
+        root.clone(),
+        std::sync::Arc::clone(&focus_state),
+        per_app,
+        std::sync::Arc::clone(&focus_runtime),
+    );
+
     // Claim `BUS_NAME` and serve the interface. Under `Type=dbus` this does
     // not return until the name is owned — the unit's "started" point.
     let conn = db::serve(api, address_opt().as_deref()).await?;
@@ -316,6 +349,124 @@ async fn run() -> anyhow::Result<()> {
     eprintln!("hidra-core: shutting down");
     drop(conn);
     Ok(())
+}
+
+/// The daemon's focus wiring (ticket #18, ADR-0003): the first-launch
+/// extension auto-install + the app-switch loop over the real D-Bus backend.
+///
+/// Runs on its own task so the D-Bus server comes up regardless of the
+/// extension's state:
+///
+/// 1. **Auto-install** — copy the bundled artifact to the user's GNOME Shell
+///    extensions directory when missing or version-mismatched (the version is
+///    tracked in the global config), then best-effort enable it in the running
+///    Shell via `org.gnome.Shell.Extensions`. A fresh install needs a one-time
+///    Shell restart — the user is warned (spec §7).
+/// 2. **App-switch loop** — connect the D-Bus focus backend and probe it
+///    (`GetFocusedWmClass`); when reachable, the per-app state is `Active`
+///    and every focus change (the initial snapshot, then each
+///    `FocusedWmClassChanged` signal) resolves the Binding (case-insensitive
+///    exact on the class part) and Activates the bound Profile (Default on no
+///    match) through the shared Activation runtime, recording the focused id
+///    into the shared state the D-Bus API reports. When not reachable, the
+///    per-app state is `ExtensionRequired` with the install hint — per-app
+///    switching is off (the Default Profile stays active), the Core keeps
+///    running (ADR-0003 degradation).
+fn spawn_focus_task(
+    root: PathBuf,
+    focus_state: hidra_core::focus::SharedFocusState,
+    per_app: std::sync::Arc<std::sync::Mutex<hidra_core::focus::PerAppState>>,
+    runtime: std::sync::Arc<std::sync::Mutex<ProfileRuntime>>,
+) {
+    tokio::spawn(async move {
+        let store = hidra_core::config::ConfigStore::open(root.clone());
+        let target = hidra_ext::extension_dir();
+
+        // 1. First-launch auto-install (idempotent; version-tracked).
+        match hidra_core::focus::install::ensure_installed(&store, &target) {
+            hidra_core::focus::install::InstallOutcome::UpToDate { version } => {
+                eprintln!("hidra-core: GNOME extension v{version} already installed");
+            }
+            hidra_core::focus::install::InstallOutcome::Installed { version } => {
+                eprintln!(
+                    "hidra-core: installed GNOME extension v{version} — \
+                     ONE-TIME GNOME Shell restart required (log out / log in on Wayland); \
+                     per-app switching activates after it"
+                );
+                // Best-effort activation in the running Shell; a freshly
+                // copied extension is not always visible to it, hence the
+                // restart warning above (spec §7).
+                if let Err(e) =
+                    hidra_core::focus::install::enable_in_shell(address_opt().as_deref()).await
+                {
+                    eprintln!("hidra-core: Shell enable skipped ({e}) — restart the Shell once");
+                }
+            }
+            hidra_core::focus::install::InstallOutcome::Failed(e) => {
+                eprintln!("hidra-core: extension install skipped ({e}) — per-app switching off");
+            }
+        }
+
+        // 2. The app-switch loop over the D-Bus backend (degrading).
+        let provider =
+            match hidra_core::focus::dbus::DbusFocusProvider::connect(address_opt().as_deref())
+                .await
+            {
+                Ok(p) => p,
+                Err(e) => {
+                    // ADR-0003 degradation: no extension, no session bus — the
+                    // Core keeps running, per-app switching is off (the Default
+                    // Profile stays active), and the UI-visible state reports
+                    // "extension required" with the install affordance.
+                    eprintln!(
+                        "hidra-core: focus extension not reachable ({e}) — per-app switching off"
+                    );
+                    *per_app.lock().unwrap() = hidra_core::focus::PerAppState::ExtensionRequired {
+                        install_hint: String::from(
+                            "run `hidra extension install` (or restart the Core once)",
+                        ),
+                    };
+                    return;
+                }
+            };
+        // Reachable: per-app switching is live (the UI's Profiles tab stops
+        // showing the "extension required" banner).
+        *per_app.lock().unwrap() = hidra_core::focus::PerAppState::Active;
+        eprintln!("hidra-core: focus extension reachable — per-app switching is live");
+
+        // The loop: the initial snapshot (closes the startup race), then
+        // every signal. Each change resolves the Binding and Activates the
+        // bound Profile through the shared runtime.
+        let state_for_loop = std::sync::Arc::clone(&focus_state);
+        let rt_for_loop = std::sync::Arc::clone(&runtime);
+        let (tx, mut rx) = futures::channel::mpsc::unbounded::<Option<String>>();
+        let mut forward = Box::pin(provider.forward_signals(tx));
+        // The snapshot first (the daemon subscribes, then reads — the same
+        // ordering the fake-based tests assert).
+        let initial = provider.focused_async().await;
+        state_for_loop.set(initial.clone());
+        {
+            let mut rt = rt_for_loop.lock().unwrap();
+            rt.activate_on_focus(initial.as_deref());
+        }
+        loop {
+            tokio::select! {
+                // A focus change from the extension's signal.
+                Some(id) = rx.next() => {
+                    state_for_loop.set(id.clone());
+                    let mut rt = rt_for_loop.lock().unwrap();
+                    rt.activate_on_focus(id.as_deref());
+                }
+                // The signal stream ended (the extension went away): the
+                // loop is over; per-app switching is off until the next start.
+                _ = &mut forward => break,
+            }
+        }
+        eprintln!("hidra-core: focus signal stream ended — per-app switching off");
+        *per_app.lock().unwrap() = hidra_core::focus::PerAppState::ExtensionRequired {
+            install_hint: String::from("run `hidra extension install` (or restart the Core once)"),
+        };
+    });
 }
 
 /// The startup Activation: read the active Profile from the Config store and
@@ -1032,6 +1183,90 @@ fn button(sub: Option<&str>, slot: Option<&str>, action: Option<&str>) -> anyhow
         ),
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// T7 — focus: the bundled GNOME extension + per-app Activation (ticket #18)
+// ---------------------------------------------------------------------------
+
+/// `hidra extension <status|install>` — the bundled GNOME Shell extension's
+/// state and its (re-)install (ticket #18, ADR-0003).
+///
+/// - `status` — the version tracked in the global config vs the bundled
+///   artifact, the artifact's presence on disk, and the Shell's reachability
+///   (the D-Bus probe). Reports the per-app switching state the UI shows.
+/// - `install` — (re-)install the artifact now (the first-launch auto-install
+///   made manual) and best-effort enable it in the running Shell; a fresh
+///   install warns of the one-time Shell restart (spec §7).
+async fn extension(sub: Option<&str>) -> anyhow::Result<()> {
+    let root = config_root();
+    let store = hidra_core::config::ConfigStore::open(root.clone());
+    let target = hidra_ext::extension_dir();
+    match sub {
+        Some("status") => {
+            let global = store.load_global()?;
+            let bundled = hidra_ext::EXTENSION_VERSION;
+            let recorded = global.extension.version.as_deref().unwrap_or("(none)");
+            let present = hidra_core::focus::install::artifact_present(&target);
+            println!("bundled version : {bundled}");
+            println!("installed version: {recorded}");
+            println!(
+                "artifact on disk  : {} ({})",
+                if present { "yes" } else { "no" },
+                target.display()
+            );
+            match hidra_core::focus::install::ensure_installed(&store, &target) {
+                hidra_core::focus::install::InstallOutcome::UpToDate { .. } => {
+                    println!("install state     : up to date")
+                }
+                hidra_core::focus::install::InstallOutcome::Installed { version } => {
+                    println!("install state     : (re-)installed v{version}")
+                }
+                hidra_core::focus::install::InstallOutcome::Failed(e) => {
+                    println!("install state     : FAILED ({e})")
+                }
+            }
+            // Shell reachability: the D-Bus probe (the same check the daemon's
+            // focus task makes). Absent = per-app switching off (ADR-0003).
+            match hidra_core::focus::dbus::probe(address_opt().as_deref()).await {
+                Ok(()) => println!("shell extension : reachable — per-app switching is live"),
+                Err(e) => println!(
+                    "shell extension : NOT reachable ({e}) — per-app switching is off \
+                     (Default Profile active); run `hidra extension install`"
+                ),
+            }
+            Ok(())
+        }
+        Some("install") => {
+            match hidra_core::focus::install::ensure_installed(&store, &target) {
+                hidra_core::focus::install::InstallOutcome::UpToDate { version } => {
+                    println!("extension v{version} already installed — nothing to do");
+                }
+                hidra_core::focus::install::InstallOutcome::Installed { version } => {
+                    println!("installed extension v{version} at {}", target.display());
+                    println!(
+                        "WARNING: a ONE-TIME GNOME Shell restart is required \
+                         (log out / log in on Wayland) before the extension loads"
+                    );
+                    match hidra_core::focus::install::enable_in_shell(address_opt().as_deref())
+                        .await
+                    {
+                        Ok(()) => println!("enabled in the running Shell"),
+                        Err(e) => println!(
+                            "Shell enable skipped ({e}) — the one-time restart above covers it"
+                        ),
+                    }
+                }
+                hidra_core::focus::install::InstallOutcome::Failed(e) => {
+                    anyhow::bail!("extension install failed: {e}");
+                }
+            }
+            Ok(())
+        }
+        other => {
+            anyhow::bail!("unknown extension subcommand {other:?} (use `status` or `install`)")
+        }
+    }
 }
 
 #[cfg(test)]

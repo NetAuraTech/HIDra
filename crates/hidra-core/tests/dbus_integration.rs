@@ -15,6 +15,7 @@
 //! Skipped if `dbus-daemon` is not installed.
 
 use std::process::{Child, Command};
+use std::sync::Arc;
 use std::time::Duration;
 
 use zbus::fdo::DBusProxy;
@@ -22,8 +23,14 @@ use zbus::fdo::DBusProxy;
 const BUS_NAME: &str = "net.netauratech.hidra1";
 
 fn tmp_dir(tag: &str) -> std::path::PathBuf {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static SEQ: AtomicU32 = AtomicU32::new(0);
     let mut p = std::env::temp_dir();
-    p.push(format!("hidra-dbtest-{tag}-{}", std::process::id()));
+    p.push(format!(
+        "hidra-dbtest-{tag}-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
     let _ = std::fs::remove_dir_all(&p);
     std::fs::create_dir_all(&p).unwrap();
     p
@@ -150,4 +157,175 @@ async fn core_serves_dbus_and_the_ui_proxy_reads_it() {
     drop(proxy);
     drop(client);
     server.abort();
+}
+
+/// End-to-end per-app switching (ticket #18, issue #18 acceptance):
+/// **focus app X → Profile X active, observable via the D-Bus API**; focus
+/// app Y → Profile Y. The Core serves its real D-Bus API on a private bus
+/// with a real `ActivationRuntime` over `FakeDevice`s; the focus side is
+/// driven through the in-memory `FocusProvider` fake (the seam — no Shell,
+/// no hardware), exactly as the daemon's focus task drives it.
+#[tokio::test]
+async fn focus_change_activates_the_bound_profile_observable_over_dbus() {
+    let Some(bus) = PrivateBus::start() else {
+        eprintln!("SKIP: dbus-daemon not available");
+        return;
+    };
+
+    // The Config store: two Profiles bound to two apps, each with a
+    // distinguishable DPI the fake Device can show.
+    let cfg_root = tmp_dir("focus-cfg");
+    {
+        let manager = hidra_core::profiles::ProfileManager::open(&cfg_root);
+        manager.create("Gaming").unwrap();
+        manager.create("Work").unwrap();
+        {
+            let mut global = manager.store().load_global().unwrap();
+            global.bindings.push(hidra_core::config::Binding {
+                profile_id: "gaming".into(),
+                app_ids: vec!["steam".into()],
+            });
+            global.bindings.push(hidra_core::config::Binding {
+                profile_id: "work".into(),
+                app_ids: vec!["firefox".into()],
+            });
+            manager.store().save_global(&global).unwrap();
+        }
+        let mut p = manager.store().load_profile("gaming").unwrap();
+        p.g502_x.dpi = 8000;
+        manager.store().save_profile(&p).unwrap();
+        let mut p = manager.store().load_profile("work").unwrap();
+        p.g502_x.dpi = 1600;
+        manager.store().save_profile(&p).unwrap();
+    }
+
+    // The focus seam: the in-memory provider (the extension's stand-in) and
+    // the shared state the D-Bus API reports.
+    let focus = Arc::new(hidra_core::focus::MemoryFocusProvider::new(None));
+    let shared: hidra_core::focus::SharedFocusState =
+        Arc::new(hidra_core::focus::FocusState::default());
+
+    // The activation side: a runtime over fake Devices (the push surface).
+    // The fake holds the G502 X's DPI at 2400 (the dump value) — every
+    // switch must move it to the bound Profile's value. The runtime shares
+    // the CoreApi's Config store root, and the push it performs is observed
+    // through the fake Device (the re-read) and through the active Profile
+    // the D-Bus API reports.
+    let g502 = hidra_core::device::FakeDevice::g502x();
+    let runtime = Arc::new(std::sync::Mutex::new(
+        hidra_core::profiles::ActivationRuntime::new(&cfg_root, vec![Box::new(g502)]),
+    ));
+
+    // The daemon's wiring, in the shape the real focus task runs it: the
+    // app-switch loop over the FocusProvider seam, each change resolving the
+    // Binding and pushing through the runtime, and recording the focused id
+    // into the shared state the D-Bus API reads. The runtime's manager and
+    // the CoreApi share the same Config store root, so `set_active` inside
+    // `activate_on_focus` is what the D-Bus API reads back.
+    let rt_for_task = Arc::clone(&runtime);
+    let shared_for_task = Arc::clone(&shared);
+    let provider_for_loop = Arc::clone(&focus);
+    let focus_task = tokio::spawn(async move {
+        hidra_core::focus::run_app_switch_loop(&provider_for_loop, move |id| {
+            // The daemon's per-change wiring: record + resolve + push.
+            shared_for_task.set(id.clone());
+            let mut rt = rt_for_task.lock().unwrap();
+            rt.activate_on_focus(id.as_deref());
+        })
+        .await;
+    });
+
+    // Server: serve the Core API on the private bus, with the shared focus
+    // state and the per-app state the extension probe would set.
+    let server_addr = bus.address.clone();
+    let cfg_for_server = cfg_root.clone();
+    let server = tokio::spawn(async move {
+        let api = hidra_core::db::CoreApi::with_focus_state(&cfg_for_server, Arc::clone(&shared));
+        api.set_per_app_state(hidra_core::focus::PerAppState::Active);
+        let conn = hidra_core::db::serve(api, Some(&server_addr))
+            .await
+            .expect("serve claims the bus name");
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        drop(conn);
+    });
+
+    // Client: the REAL UI proxy against the Core.
+    let client = zbus::connection::Builder::address(bus.address.as_str())
+        .build()
+        .await
+        .expect("client connection");
+    let proxy = hidra_ui::Hidra1Proxy::new(&client)
+        .await
+        .expect("Hidra1 proxy");
+
+    // Wait for the focus task to subscribe (the daemon subscribes before
+    // acting — the same ordering the test asserts on the fake).
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // Focus app X (steam) → the Gaming Profile activates, DPI 8000.
+    focus.set_focused(Some("steam".into()));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        proxy.get_active_profile().await.expect("GetActiveProfile"),
+        "gaming",
+        "focus app X → Profile X active (observable via the D-Bus API)"
+    );
+    assert_eq!(
+        proxy.get_focused_app().await.expect("GetFocusedApp"),
+        "steam"
+    );
+    assert_device_dpi(&runtime, 8000);
+
+    // Focus app Y (firefox) → the Work Profile activates, DPI 1600.
+    focus.set_focused(Some("firefox".into()));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        proxy.get_active_profile().await.expect("GetActiveProfile"),
+        "work",
+        "focus app Y → Profile Y"
+    );
+    assert_device_dpi(&runtime, 1600);
+
+    // Focus an unbound app → the Default Profile (no match → Default).
+    focus.set_focused(Some("gedit".into()));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        proxy.get_active_profile().await.expect("GetActiveProfile"),
+        "default"
+    );
+    assert_device_dpi(&runtime, 850);
+
+    // The per-app state the UI reads: live (the extension is "reachable").
+    let (live, hint) = proxy.get_per_app_state().await.expect("GetPerAppState");
+    assert!(live, "per-app switching is live");
+    assert!(hint.is_empty());
+
+    focus.close();
+    drop(proxy);
+    drop(client);
+    server.abort();
+    focus_task.abort();
+    let _ = std::fs::remove_dir_all(&cfg_root);
+}
+
+/// Read the G502 X's DPI back through the runtime's Device (the re-read of a
+/// pushed value — the observable the acceptance criterion names).
+fn assert_device_dpi(
+    runtime: &Arc<std::sync::Mutex<hidra_core::profiles::ActivationRuntime>>,
+    expected: u16,
+) {
+    let mut rt = runtime.lock().unwrap();
+    let g502 = rt
+        .devices_mut()
+        .iter_mut()
+        .find(|d| d.kind() == hidra_core::device::DeviceKind::G502X)
+        .expect("the G502 X fake is present");
+    let bytes = g502
+        .read(0x2201, 0x00)
+        .expect("the DPI cell reads on the live fake");
+    assert_eq!(
+        u16::from_le_bytes([bytes[0], bytes[1]]),
+        expected,
+        "the pushed DPI landed on the Device"
+    );
 }
