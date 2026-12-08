@@ -34,12 +34,49 @@ pub trait Device: Send {
 
     /// True when the Device is currently reachable on its live Channel.
     fn is_online(&self) -> bool;
+
+    /// Set whether the Device is reachable (hot-plug / wake from sleep).
+    ///
+    /// Only the in-memory fakes implement anything meaningful here; a real
+    /// Device's liveness is a property of its live Channel (ping), not a flag
+    /// the Core can toggle, so the real backend ignores the call. Tests use it
+    /// to fake a Device going asleep (push fails) and waking (retry succeeds).
+    fn set_online(&mut self, _online: bool) {}
 }
 
 /// Error returned by a [`Device`] read/write.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("device error: {0}")]
 pub struct DeviceError(pub String);
+
+/// A mutable reference to a Device is itself a Device — so engines written
+/// over `&mut dyn Device` (the Activation engine, over a heterogeneous set of
+/// present Devices) type-check against the same seam.
+impl<T: Device + ?Sized> Device for &mut T {
+    fn serial(&self) -> &str {
+        (**self).serial()
+    }
+
+    fn kind(&self) -> DeviceKind {
+        (**self).kind()
+    }
+
+    fn read(&mut self, feature: u16, register: u8) -> Result<Vec<u8>, DeviceError> {
+        (**self).read(feature, register)
+    }
+
+    fn write(&mut self, feature: u16, register: u8, data: &[u8]) -> Result<(), DeviceError> {
+        (**self).write(feature, register, data)
+    }
+
+    fn is_online(&self) -> bool {
+        (**self).is_online()
+    }
+
+    fn set_online(&mut self, online: bool) {
+        (**self).set_online(online)
+    }
+}
 
 /// Which of the three HIDra-managed Devices this is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

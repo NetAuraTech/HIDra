@@ -33,6 +33,10 @@ pub enum StoreError {
     SchemaVersion(u32, String),
     #[error("Profile {0} not found")]
     NotFound(String),
+    #[error("the Default Profile ({0}) always exists and cannot be deleted")]
+    DefaultProtected(String),
+    #[error("invalid Profile name {0:?}")]
+    InvalidName(String),
 }
 
 /// The on-disk Config store.
@@ -45,9 +49,7 @@ impl ConfigStore {
     /// Open the store rooted at `root`.
     #[must_use]
     pub fn open(root: impl Into<PathBuf>) -> Self {
-        Self {
-            root: root.into(),
-        }
+        Self { root: root.into() }
     }
 
     /// Open the store at the default location (`~/.config/hidra`).
@@ -107,9 +109,11 @@ impl ConfigStore {
     /// Atomically persist the global config.
     pub fn save_global(&self, global: &GlobalConfig) -> Result<(), StoreError> {
         self.ensure_layout()?;
-        write_atomic(&self.global_path(), &serde_json::to_string_pretty(global).map_err(|e| {
-            StoreError::Json("config.json".into(), e)
-        })?)
+        write_atomic(
+            &self.global_path(),
+            &serde_json::to_string_pretty(global)
+                .map_err(|e| StoreError::Json("config.json".into(), e))?,
+        )
     }
 
     /// List every Profile id in the store (sorted, so the order is stable).
@@ -135,10 +139,9 @@ impl ConfigStore {
     /// Load one Profile by id.
     pub fn load_profile(&self, id: &str) -> Result<Profile, StoreError> {
         let path = self.profile_path(id);
-        let body = fs::read_to_string(&path)
-            .map_err(|_| StoreError::NotFound(id.to_string()))?;
-        let profile: Profile =
-            serde_json::from_str(&body).map_err(|e| StoreError::Json(path.display().to_string(), e))?;
+        let body = fs::read_to_string(&path).map_err(|_| StoreError::NotFound(id.to_string()))?;
+        let profile: Profile = serde_json::from_str(&body)
+            .map_err(|e| StoreError::Json(path.display().to_string(), e))?;
         Ok(profile)
     }
 
@@ -147,9 +150,8 @@ impl ConfigStore {
         self.ensure_layout()?;
         write_atomic(
             &self.profile_path(&profile.id),
-            &serde_json::to_string_pretty(profile).map_err(|e| {
-                StoreError::Json(format!("profiles/{}.json", profile.id), e)
-            })?,
+            &serde_json::to_string_pretty(profile)
+                .map_err(|e| StoreError::Json(format!("profiles/{}.json", profile.id), e))?,
         )
     }
 
@@ -160,6 +162,22 @@ impl ConfigStore {
             map.insert(id.clone(), self.load_profile(&id)?);
         }
         Ok(map)
+    }
+
+    /// Delete one Profile from the store (its `profiles/<id>.json` file).
+    ///
+    /// The Default Profile **cannot be deleted** (spec: it always exists);
+    /// attempting it is refused with [`StoreError::DefaultProtected`]. A
+    /// missing id yields [`StoreError::NotFound`].
+    pub fn delete_profile(&self, id: &str) -> Result<(), StoreError> {
+        if id == super::DEFAULT_PROFILE_ID {
+            return Err(StoreError::DefaultProtected(id.to_string()));
+        }
+        let path = self.profile_path(id);
+        fs::remove_file(&path).map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => StoreError::NotFound(id.to_string()),
+            _ => StoreError::Io(e),
+        })
     }
 }
 
@@ -224,9 +242,7 @@ mod tests {
             }],
             firmware_map: vec![Mapping {
                 input: MappingInput::Button(272),
-                action: MappingAction::Macro {
-                    id: "spam".into(),
-                },
+                action: MappingAction::Macro { id: "spam".into() },
             }],
             spy_host_mode: true,
             ..Default::default()
@@ -292,8 +308,7 @@ mod tests {
         store.ensure_layout().unwrap();
         fs::write(
             store.global_path(),
-            serde_json::json!({ "schema_version": 999, "default_profile": "default" })
-                .to_string(),
+            serde_json::json!({ "schema_version": 999, "default_profile": "default" }).to_string(),
         )
         .unwrap();
         let err = store.load_global().unwrap_err();

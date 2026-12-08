@@ -19,8 +19,8 @@
 
 use std::io;
 
-use evdev::uinput::VirtualDevice;
 use evdev::InputEvent;
+use evdev::uinput::VirtualDevice;
 
 /// Error returned by an [`InputChannel`] reinjection.
 #[derive(Debug, thiserror::Error)]

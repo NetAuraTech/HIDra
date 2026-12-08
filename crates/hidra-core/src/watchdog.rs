@@ -55,8 +55,7 @@ pub fn sd_notify(payload: &str) {
             } else {
                 // Filesystem path socket.
                 let n = b.len().min(sa.sun_path.len() - 1);
-                let path: &[i8] =
-                    unsafe { std::slice::from_raw_parts(b.as_ptr() as *const i8, n) };
+                let path: &[i8] = unsafe { std::slice::from_raw_parts(b.as_ptr() as *const i8, n) };
                 sa.sun_path[..n].copy_from_slice(path);
                 sa.sun_path[n] = 0;
                 n + 1
@@ -64,8 +63,7 @@ pub fn sd_notify(payload: &str) {
         }
         None => return,
     };
-    let socklen =
-        std::mem::size_of::<libc::sa_family_t>() + path_len;
+    let socklen = std::mem::size_of::<libc::sa_family_t>() + path_len;
 
     let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_DGRAM, 0) };
     if fd < 0 {
@@ -144,8 +142,14 @@ mod tests {
     fn interval_is_half_the_systemd_budget() {
         // systemd sets WATCHDOG_USEC = 2 × WatchdogSec; we ping at half, i.e.
         // once per WatchdogSec, so a ping always lands inside the window.
-        assert_eq!(interval_from_usec(Some(20_000_000)), Duration::from_secs(10));
-        assert_eq!(interval_from_usec(Some(30_000_000)), Duration::from_secs(15));
+        assert_eq!(
+            interval_from_usec(Some(20_000_000)),
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            interval_from_usec(Some(30_000_000)),
+            Duration::from_secs(15)
+        );
     }
 
     #[test]

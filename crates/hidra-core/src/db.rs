@@ -16,7 +16,7 @@
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-use zbus::{interface, DBusError};
+use zbus::{DBusError, interface};
 
 use crate::config::{ConfigStore, GlobalConfig};
 
@@ -59,7 +59,8 @@ impl CoreError {
 /// Profile id.
 pub struct CoreApi {
     store: Mutex<ConfigStore>,
-    /// The active Profile id (runtime state; set at startup / on activation).
+    /// The active Profile id (runtime mirror of the Config store's
+    /// `active_profile` — the store is the source of truth, ticket #15).
     active: Mutex<Option<String>>,
 }
 
@@ -109,14 +110,15 @@ impl CoreApi {
         api
     }
 
-    /// The active Profile id, falling back to the Default Profile until
-    /// Activation sets one.
+    /// The active Profile id: the runtime mirror when set, else the Config
+    /// store's persisted `active_profile` (the source of truth — it survives a
+    /// Core restart, ticket #15), else the Default Profile.
     fn active_id(&self, global: &GlobalConfig) -> String {
         self.active
             .lock()
             .unwrap()
             .clone()
-            .unwrap_or_else(|| global.default_profile.clone())
+            .unwrap_or_else(|| global.active_profile.clone())
     }
 
     /// On first launch, persist the Default Profile if it is missing, then
@@ -136,17 +138,34 @@ impl CoreApi {
             .iter()
             .any(|id| id == &global.default_profile)
         {
-            let _ = store.save_profile(&crate::config::default_profile()).inspect_err(|e| {
-                eprintln!("hidra: cannot persist default profile: {e}");
-            });
+            let _ = store
+                .save_profile(&crate::config::default_profile())
+                .inspect_err(|e| {
+                    eprintln!("hidra: cannot persist default profile: {e}");
+                });
         }
-        *self.active.lock().unwrap() = Some(global.default_profile);
+        *self.active.lock().unwrap() = Some(global.active_profile);
     }
 
-    /// Activate a Profile by id. This records the active id (the idempotent
-    /// device push itself is P3); the D-Bus API immediately reflects it.
+    /// Activate a Profile by id: persist it as the active Profile in the
+    /// Config store (the source of truth — it survives a Core restart) and
+    /// mirror it in the runtime state so the D-Bus API reflects it immediately.
+    /// The idempotent device push is the Activation engine's job (ticket #15);
+    /// the caller (the CLI's `profile use`, the daemon's startup) drives it.
     pub fn set_active(&self, id: impl Into<String>) {
-        *self.active.lock().unwrap() = Some(id.into());
+        let id = id.into();
+        // Persist the active Profile (best-effort: a write failure is logged,
+        // the runtime mirror still moves so the API stays coherent).
+        {
+            let store = self.store.lock().unwrap();
+            if let Ok(mut global) = store.load_global() {
+                global.active_profile = id.clone();
+                if let Err(e) = store.save_global(&global) {
+                    eprintln!("hidra: cannot persist active profile: {e}");
+                }
+            }
+        }
+        *self.active.lock().unwrap() = Some(id);
     }
 }
 

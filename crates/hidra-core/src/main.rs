@@ -11,6 +11,13 @@
 //! - `set-dpi <n>` — write the G502 X's DPI on its live Channel and read it back.
 //! - `managers` — list the competing HID++ managers currently running (feeds the
 //!   UI conflict badge).
+//! - `profiles create <name>` — create a Profile (Config store).
+//! - `profiles list` — list every Profile (default/active flags).
+//! - `profiles set-default <id>` — make a Profile the Default.
+//! - `profiles delete <id>` — delete a Profile (the Default cannot be deleted).
+//! - `profile use <id>` — make a Profile active and **push** it to the present
+//!   Devices (idempotent Activation, ticket #15).
+//! - `profile set-dpi <n>` — set the active Profile's mouse DPI and push it.
 //!
 //! These hardware commands open real hidraw nodes and are not run in CI.
 //!
@@ -21,6 +28,8 @@
 //! cargo run -p hidra-core -- devices            # T3 Detection engine (real hardware)
 //! cargo run -p hidra-core -- set-dpi 2400       # T3 DPI write (real hardware)
 //! cargo run -p hidra-core -- managers           # T3 competing-manager detection
+//! cargo run -p hidra-core -- profiles list      # T4 Profile management
+//! cargo run -p hidra-core -- profile use racing # T4 Activation (real hardware)
 //! ```
 
 use std::path::PathBuf;
@@ -29,6 +38,7 @@ use hidpp::protocol::ProtocolVersion;
 use hidra_core::config::default_root;
 use hidra_core::db::{self, CoreApi};
 use hidra_core::detection::{self, transport};
+use hidra_core::profiles::{ProfileManager, real};
 use zbus::proxy;
 
 /// The D-Bus coordinates the Core serves (re-used by the `client` subcommand;
@@ -55,7 +65,7 @@ struct ProfileInfo {
 #[proxy(
     interface = "net.netauratech.hidra1",
     default_service = "net.netauratech.hidra1",
-    default_path = "/net/netauratech/hidra1",
+    default_path = "/net/netauratech/hidra1"
 )]
 trait Hidra1Client {
     fn list_profiles(&self) -> zbus::Result<Vec<ProfileInfo>>;
@@ -66,16 +76,26 @@ trait Hidra1Client {
 async fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
-        Some("client") => {
-            client(args.get(1).map(String::as_str).unwrap_or("list-profiles")).await
-        }
+        Some("client") => client(args.get(1).map(String::as_str).unwrap_or("list-profiles")).await,
         // The T3 Detection & Channel engine — real-hardware commands (not run in CI):
         Some("devices") => devices().await,
         Some("set-dpi") => set_dpi(args.get(1).map(String::as_str)).await,
         Some("managers") => managers().await,
+        // T4 — Profile management + Activation (ticket #15):
+        Some("profiles") => profiles(
+            args.get(1).map(String::as_str),
+            args.get(2).map(String::as_str),
+        ),
+        Some("profile") => {
+            profile(
+                args.get(1).map(String::as_str),
+                args.get(2).map(String::as_str),
+            )
+            .await
+        }
         Some("run") | None => run().await,
         Some(other) => anyhow::bail!(
-            "unknown subcommand {other:?} (use `run`, `client <list-profiles|active-profile>`, `devices`, `set-dpi <n>`, or `managers`)"
+            "unknown subcommand {other:?} (use `run`, `client <list-profiles|active-profile>`, `devices`, `set-dpi <n>`, `managers`, `profiles <create|list|set-default|delete>`, or `profile <use|set-dpi>`)"
         ),
     }
 }
@@ -173,7 +193,28 @@ async fn run() -> anyhow::Result<()> {
         .map(PathBuf::from)
         .unwrap_or_else(|_| default_root());
     let root_display = root.display().to_string();
-    let api = CoreApi::new(root);
+    let api = CoreApi::new(root.clone());
+
+    // Startup Activation (ticket #15): re-push the active Profile (persisted
+    // in the Config store — it survives the restart) to the present Devices.
+    // Best-effort: a Device that is not present / not live is skipped (the
+    // next state change retries it). The push runs on the real transport; in
+    // CI (no hidraw) it finds no Devices and is a no-op.
+    match startup_activation(&root).await {
+        Ok(lines) if lines.is_empty() => {
+            eprintln!("hidra-core: startup Activation — no Devices present");
+        }
+        Ok(lines) => {
+            for line in &lines {
+                eprintln!("hidra-core: startup Activation — {line}");
+            }
+        }
+        Err(e) => {
+            // Never fatal: the Config store is the source of truth; the
+            // Activation retries on the next state change (ADR-0004).
+            eprintln!("hidra-core: startup Activation skipped ({e})");
+        }
+    }
 
     // Claim `BUS_NAME` and serve the interface. Under `Type=dbus` this does
     // not return until the name is owned — the unit's "started" point.
@@ -189,6 +230,15 @@ async fn run() -> anyhow::Result<()> {
     eprintln!("hidra-core: shutting down");
     drop(conn);
     Ok(())
+}
+
+/// The startup Activation: read the active Profile from the Config store and
+/// push it to the present Devices over the real transport. Returns one summary
+/// line per Device with a v1 push surface (empty when no Device is present).
+async fn startup_activation(root: &std::path::Path) -> anyhow::Result<Vec<String>> {
+    let manager = ProfileManager::open(root.to_path_buf());
+    let profile = manager.active()?;
+    Ok(real::push_profile(&profile).await)
 }
 
 async fn client(method: &str) -> anyhow::Result<()> {
@@ -207,6 +257,106 @@ async fn client(method: &str) -> anyhow::Result<()> {
             println!("{}", proxy.get_active_profile().await?);
         }
         other => anyhow::bail!("unknown client method {other:?}"),
+    }
+    Ok(())
+}
+
+/// The Config store root for the CLI commands (`$HIDRA_CONFIG_ROOT` or the
+/// default `~/.config/hidra`).
+fn config_root() -> PathBuf {
+    std::env::var("HIDRA_CONFIG_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| default_root())
+}
+
+/// `hidra profiles <create|list|set-default|delete> [name]` — Profile
+/// management in the Config store (ticket #15). The Default Profile always
+/// exists and cannot be deleted.
+fn profiles(sub: Option<&str>, arg: Option<&str>) -> anyhow::Result<()> {
+    let manager = ProfileManager::open(config_root());
+    match sub {
+        Some("create") => {
+            let Some(name) = arg else {
+                anyhow::bail!("usage: hidra profiles create <name>");
+            };
+            let profile = manager.create(name)?;
+            println!("created Profile {} ({})", profile.name, profile.id);
+        }
+        Some("list") => {
+            for info in manager.list()? {
+                let mut marks = Vec::new();
+                if info.is_default {
+                    marks.push("default");
+                }
+                if info.is_active {
+                    marks.push("active");
+                }
+                let marks = if marks.is_empty() {
+                    String::new()
+                } else {
+                    format!("  [{}]", marks.join(", "))
+                };
+                println!("{:<16} {}{}", info.id, info.name, marks);
+            }
+        }
+        Some("set-default") => {
+            let Some(id) = arg else {
+                anyhow::bail!("usage: hidra profiles set-default <id>");
+            };
+            let profile = manager.set_default(id)?;
+            println!("Default Profile is now {} ({})", profile.name, profile.id);
+        }
+        Some("delete") => {
+            let Some(id) = arg else {
+                anyhow::bail!("usage: hidra profiles delete <id>");
+            };
+            manager.delete(id)?;
+            println!("deleted Profile {id}");
+        }
+        other => anyhow::bail!(
+            "unknown profiles subcommand {other:?} (use `create <name>`, `list`, `set-default <id>`, or `delete <id>`)"
+        ),
+    }
+    Ok(())
+}
+
+/// `hidra profile <use|set-dpi> [id|n]` — Activation (ticket #15): make a
+/// Profile active and push it to the present Devices; or set the active
+/// Profile's mouse DPI and push it.
+async fn profile(sub: Option<&str>, arg: Option<&str>) -> anyhow::Result<()> {
+    let manager = ProfileManager::open(config_root());
+    match sub {
+        Some("use") => {
+            let Some(id) = arg else {
+                anyhow::bail!("usage: hidra profile use <id>");
+            };
+            let profile = manager.set_active(id)?;
+            println!("active Profile: {} ({})", profile.name, profile.id);
+            // The idempotent Activation: push the active Profile's values to
+            // the present Devices (real hardware; best-effort per Device).
+            for line in real::push_profile(&profile).await {
+                println!("{line}");
+            }
+        }
+        Some("set-dpi") => {
+            let Some(arg) = arg else {
+                anyhow::bail!("usage: hidra profile set-dpi <n>  (400..=25600)");
+            };
+            let n: u32 = arg
+                .parse()
+                .map_err(|_| anyhow::anyhow!("DPI value {arg:?} is not a number"))?;
+            let n = detection::validate_dpi(n).map_err(|e| anyhow::anyhow!("{e}"))?;
+            let mut profile = manager.active()?;
+            profile.g502_x.dpi = n as u16;
+            manager.store().save_profile(&profile)?;
+            println!("active Profile {} DPI set to {n}", profile.id);
+            for line in real::push_profile(&profile).await {
+                println!("{line}");
+            }
+        }
+        other => {
+            anyhow::bail!("unknown profile subcommand {other:?} (use `use <id>` or `set-dpi <n>`)")
+        }
     }
     Ok(())
 }

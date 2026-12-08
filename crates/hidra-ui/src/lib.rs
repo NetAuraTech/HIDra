@@ -44,7 +44,7 @@ pub struct ProfileInfo {
 #[zbus::proxy(
     interface = "net.netauratech.hidra1",
     default_service = "net.netauratech.hidra1",
-    default_path = "/net/netauratech/hidra1",
+    default_path = "/net/netauratech/hidra1"
 )]
 pub trait Hidra1 {
     fn list_profiles(&self) -> zbus::Result<Vec<ProfileInfo>>;
