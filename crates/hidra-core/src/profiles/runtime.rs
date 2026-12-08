@@ -1,0 +1,335 @@
+//! The Activation **runtime**: the startup / hot-plug / app-switch triggers
+//! that drive the [`Activate`] engine against the present Devices.
+//!
+//! The engine itself (`activate.rs`) is a pure push; this module wires the
+//! three triggers the GLOSSARY names:
+//!
+//! - **Startup** — re-run Activation on the active Profile when the Core
+//!   (re)starts (the active Profile survives the restart in the Config store).
+//! - **Hot-plug** — re-run Activation when a Device appears or changes Channel
+//!   (the `Detector`'s re-Activation hook fires with the changed Devices).
+//! - **App switch** — re-run Activation when the focused application changes,
+//!   resolved through the Bindings to a Profile.
+//!
+//! The runtime holds the **present Devices** (the hot-plug surface) and the
+//! active Profile (read from the Config store — the source of truth), and
+//! re-Activates on each trigger. It is device-agnostic: it drives
+//! [`Activate`] over whatever `Box<dyn Device>` set the detector resolved.
+
+use std::sync::Arc;
+
+use crate::config::Profile;
+use crate::detection::DetectedDevice;
+use crate::device::{Device, DeviceKind};
+
+use super::activate::{Activate, ActivationOutcome};
+use super::history::WriteHistory;
+use super::manage::ProfileManager;
+
+/// The Activation runtime: the triggers + the push engine, over the present
+/// Devices and the Config store.
+pub struct ActivationRuntime {
+    manager: ProfileManager,
+    history: Arc<WriteHistory>,
+    /// The present Devices (the hot-plug surface). A hot-plug replaces or
+    /// extends this set; the runtime re-Activates against it.
+    devices: Vec<Box<dyn Device>>,
+}
+
+impl ActivationRuntime {
+    /// A runtime over the Config store rooted at `root`, with the given
+    /// present Devices (may be empty — nothing to push yet).
+    #[must_use]
+    pub fn new(root: impl Into<std::path::PathBuf>, devices: Vec<Box<dyn Device>>) -> Self {
+        Self {
+            manager: ProfileManager::open(root),
+            history: Arc::new(WriteHistory::new()),
+            devices,
+        }
+    }
+
+    /// The write history (the UI's System tab reads it).
+    #[must_use]
+    pub fn history(&self) -> &Arc<WriteHistory> {
+        &self.history
+    }
+
+    /// The present Devices' kinds (for logging / the UI).
+    #[must_use]
+    pub fn present_kinds(&self) -> Vec<DeviceKind> {
+        self.devices.iter().map(|d| d.kind()).collect()
+    }
+
+    /// **Startup trigger**: re-run Activation on the active Profile against
+    /// the present Devices. Called once when the Core starts (the active
+    /// Profile is read from the Config store — it survives the restart).
+    pub fn activate_on_startup(&mut self) -> ActivationOutcome {
+        self.run_active()
+    }
+
+    /// **App-switch trigger**: resolve the Profile for the focused app (via
+    /// the Bindings), make it active, and push it.
+    pub fn activate_on_focus(&mut self, focused: Option<&str>) -> ActivationOutcome {
+        match self.manager.resolve_for_focus(focused) {
+            Ok(profile) => {
+                let _ = self.manager.set_active(&profile.id);
+                self.push(&profile)
+            }
+            Err(_) => self.run_active(), // fall back to the active Profile
+        }
+    }
+
+    /// **Hot-plug trigger**: re-run Activation when a Device's state changed
+    /// (appeared / went online / switched Channel). The `changed` set is the
+    /// detector's diff; the runtime re-Activates the active Profile against
+    /// the whole present set (a Device that came back may hold drifted state).
+    pub fn activate_on_hotplug(&mut self, changed: &[DetectedDevice]) -> ActivationOutcome {
+        if changed.is_empty() {
+            // Nothing changed: no re-Activation (idempotence — the detector
+            // fires the hook even on an unchanged state; skip the push).
+            return ActivationOutcome {
+                profile_id: self.manager.active_id().unwrap_or_default(),
+                devices_considered: Vec::new(),
+                writes_attempted: Vec::new(),
+                failures: Vec::new(),
+            };
+        }
+        self.run_active()
+    }
+
+    /// Replace the present Devices (a hot-plug / hot-unplug) and re-Activate.
+    pub fn set_devices(&mut self, devices: Vec<Box<dyn Device>>) -> ActivationOutcome {
+        self.devices = devices;
+        self.run_active()
+    }
+
+    /// Run Activation on the active Profile (read fresh from the store).
+    fn run_active(&mut self) -> ActivationOutcome {
+        match self.manager.active() {
+            Ok(profile) => self.push(&profile),
+            Err(_) => ActivationOutcome {
+                profile_id: String::new(),
+                devices_considered: Vec::new(),
+                writes_attempted: Vec::new(),
+                failures: Vec::new(),
+            },
+        }
+    }
+
+    /// Push one Profile to the present Devices through the engine.
+    fn push(&mut self, profile: &Profile) -> ActivationOutcome {
+        let mut engine = Activate::new(
+            self.devices.iter_mut().map(|b| b.as_mut()).collect(),
+            self.history.clone(),
+        );
+        engine.run(profile)
+    }
+}
+
+/// The runtime does not own a [`NodeSource`](crate::detection::NodeSource):
+/// the production hot-plug path drives `activate_on_hotplug` from the
+/// detector's re-Activation hook (T3), and the tests drive `set_devices`
+/// directly. This marker documents that the runtime is the *consumer* of
+/// detection events, not their source.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::G502XConfig;
+    use crate::device::FakeDevice;
+
+    fn tmp_root(tag: &str) -> std::path::PathBuf {
+        let mut p = std::env::temp_dir();
+        p.push(format!("hidra-runtime-test-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&p);
+        p
+    }
+
+    #[test]
+    fn startup_trigger_re_activates_the_active_profile() {
+        // The active Profile survives the restart (the Config store is the
+        // source of truth); the startup trigger pushes it to the present
+        // Devices.
+        let root = tmp_root("startup");
+        let manager = ProfileManager::open(&root);
+        manager.create("Gaming").unwrap();
+        manager.set_active("gaming").unwrap();
+        // A Gaming Profile with a DPI of 1600.
+        let mut p = manager.store().load_profile("gaming").unwrap();
+        p.g502_x = G502XConfig {
+            dpi: 1600,
+            ..Default::default()
+        };
+        manager.store().save_profile(&p).unwrap();
+        drop(manager);
+
+        // "Restart" the Core: a fresh runtime over the same root, one Device.
+        let g502 = FakeDevice::g502x(); // fixture holds 2400
+        let mut rt = ActivationRuntime::new(&root, vec![Box::new(g502)]);
+        let outcome = rt.activate_on_startup();
+        assert!(outcome.all_succeeded());
+        assert_eq!(outcome.profile_id, "gaming");
+        // Re-read the Device: the pushed value is there.
+        let g502 = rt.devices[0].as_mut();
+        let bytes = g502.read(0x2201, 0x00).unwrap();
+        assert_eq!(u16::from_le_bytes([bytes[0], bytes[1]]), 1600);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hotplug_trigger_re_activates_when_a_device_changes() {
+        let root = tmp_root("hotplug");
+        let manager = ProfileManager::open(&root);
+        manager.create("Work").unwrap();
+        manager.set_active("work").unwrap();
+        let mut p = manager.store().load_profile("work").unwrap();
+        p.g502_x = G502XConfig {
+            dpi: 4000,
+            ..Default::default()
+        };
+        manager.store().save_profile(&p).unwrap();
+        drop(manager);
+
+        let g502 = FakeDevice::g502x(); // fixture holds 2400
+        let mut rt = ActivationRuntime::new(&root, vec![Box::new(g502)]);
+
+        // A hot-plug: the detector fired with one changed Device.
+        let changed = vec![DetectedDevice {
+            serial: "7C61EB01".into(),
+            kind: DeviceKind::G502X,
+            wpid: 0x4099,
+            receiver: "PowerPlay (c53a)".into(),
+            slot: Some(1),
+            live: true,
+            firmware: Some("MPM 27.00.B0016".into()),
+            battery: Some("battery 0x1004: 5600".into()),
+        }];
+        let outcome = rt.activate_on_hotplug(&changed);
+        assert!(outcome.all_succeeded());
+        let g502 = rt.devices[0].as_mut();
+        let bytes = g502.read(0x2201, 0x00).unwrap();
+        assert_eq!(u16::from_le_bytes([bytes[0], bytes[1]]), 4000);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hotplug_with_no_change_is_a_noop() {
+        let root = tmp_root("nochange");
+        let g502 = FakeDevice::g502x();
+        let mut rt = ActivationRuntime::new(&root, vec![Box::new(g502)]);
+        let outcome = rt.activate_on_hotplug(&[]);
+        assert!(outcome.writes_attempted.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn app_switch_trigger_activates_the_bound_profile() {
+        let root = tmp_root("appswitch");
+        let manager = ProfileManager::open(&root);
+        manager.create("Gaming").unwrap();
+        {
+            let mut global = manager.store().load_global().unwrap();
+            global.bindings.push(crate::config::Binding {
+                profile_id: "gaming".into(),
+                app_ids: vec!["steam".into()],
+            });
+            manager.store().save_global(&global).unwrap();
+        }
+        let mut p = manager.store().load_profile("gaming").unwrap();
+        p.g502_x = G502XConfig {
+            dpi: 8000,
+            ..Default::default()
+        };
+        manager.store().save_profile(&p).unwrap();
+        drop(manager);
+
+        let g502 = FakeDevice::g502x();
+        let mut rt = ActivationRuntime::new(&root, vec![Box::new(g502)]);
+        // Focus "steam" → the Gaming Profile activates.
+        let outcome = rt.activate_on_focus(Some("steam"));
+        assert!(outcome.all_succeeded());
+        assert_eq!(outcome.profile_id, "gaming");
+        let g502 = rt.devices[0].as_mut();
+        let bytes = g502.read(0x2201, 0x00).unwrap();
+        assert_eq!(u16::from_le_bytes([bytes[0], bytes[1]]), 8000);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn set_devices_replaces_the_present_set_and_re_activates() {
+        let root = tmp_root("setdevices");
+        let manager = ProfileManager::open(&root);
+        manager.create("Test").unwrap();
+        manager.set_active("test").unwrap();
+        let mut p = manager.store().load_profile("test").unwrap();
+        p.g502_x = G502XConfig {
+            dpi: 1234,
+            ..Default::default()
+        };
+        manager.store().save_profile(&p).unwrap();
+        drop(manager);
+
+        let g502a = FakeDevice::g502x();
+        let mut rt = ActivationRuntime::new(&root, vec![Box::new(g502a)]);
+        // Replace with a new Device.
+        let g502b = FakeDevice::g502x();
+        let outcome = rt.set_devices(vec![Box::new(g502b)]);
+        assert!(outcome.all_succeeded());
+        let g502 = rt.devices[0].as_mut();
+        let bytes = g502.read(0x2201, 0x00).unwrap();
+        assert_eq!(u16::from_le_bytes([bytes[0], bytes[1]]), 1234);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn detector_hook_drives_reactivation_on_hotplug_end_to_end() {
+        // The full path: a `Detector` (T3) over in-memory nodes fires its
+        // re-Activation hook when a Device is hot-plugged; the hook drives the
+        // runtime, which re-pushes the active Profile to the present Devices.
+        // This is the acceptance criterion "Activation re-runs on hot-plug".
+        let root = tmp_root("detector");
+        let manager = ProfileManager::open(&root);
+        manager.create("Hot").unwrap();
+        manager.set_active("hot").unwrap();
+        let mut p = manager.store().load_profile("hot").unwrap();
+        p.g502_x = G502XConfig {
+            dpi: 6400,
+            ..Default::default()
+        };
+        manager.store().save_profile(&p).unwrap();
+        drop(manager);
+
+        // The present Devices: one G502 X (the hot-plug surface). The runtime
+        // is shared with the detector's hook (Arc<Mutex<…>>: the hook is
+        // Send+Sync, the runtime is Send).
+        let g502 = FakeDevice::g502x(); // fixture holds 2400
+        let rt = std::sync::Arc::new(std::sync::Mutex::new(ActivationRuntime::new(
+            &root,
+            vec![Box::new(g502)],
+        )));
+        let hook_rt = std::sync::Arc::clone(&rt);
+        let mut nodes = crate::detection::fakes::MemoryNodes::empty();
+        nodes.add(crate::detection::Candidate {
+            device: Box::new(FakeDevice::g502x()),
+            receiver: "PowerPlay (c53a)".into(),
+            wpid: 0x4099,
+            slot: Some(1),
+        });
+        let mut detector = crate::detection::Detector::new(nodes).with_hook(move |changed| {
+            // The daemon's wiring: the hook re-Activates the runtime against
+            // the changed Devices.
+            hook_rt.lock().unwrap().activate_on_hotplug(changed);
+        });
+        detector.detect(); // the hot-plugged Device is resolved → the hook fires
+
+        // The push landed: re-read the Device through the shared runtime.
+        let mut rt = rt.lock().unwrap();
+        let g502 = rt.devices[0].as_mut();
+        let bytes = g502.read(0x2201, 0x00).unwrap();
+        assert_eq!(
+            u16::from_le_bytes([bytes[0], bytes[1]]),
+            6400,
+            "the hot-plug re-Activation pushed the active Profile's DPI"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

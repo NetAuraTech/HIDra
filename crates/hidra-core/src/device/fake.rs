@@ -91,6 +91,9 @@ pub struct FakeDevice {
     online: bool,
     /// Maps (feature, register) -> current bytes, initialized from the fixture.
     cells: HashMap<(u16, u8), Vec<u8>>,
+    /// How many writes the Device absorbed (the idempotence observable: a
+    /// repeated Activation must not grow this).
+    write_count: usize,
 }
 
 /// A NUL-padded firmware-version byte cell, the shape a real HID++ read returns
@@ -111,9 +114,18 @@ impl FakeDevice {
         let mut cells = HashMap::new();
         // DEVICE FW VERSION (0x0003) main application — the solaar dump:
         // "Firmware: 0 MPM 27.00.B0016".
-        cells.insert((feature::FW_VERSION, register::FIRMWARE), firmware_cell("MPM 27.00.B0016"));
-        cells.insert((feature::UNIFIED_BATTERY, register::BATTERY), vec![0x56, 0x00]); // 86 %
-        cells.insert((feature::ADJUSTABLE_DPI, register::DPI_CURRENT), 2400u16.to_le_bytes().to_vec());
+        cells.insert(
+            (feature::FW_VERSION, register::FIRMWARE),
+            firmware_cell("MPM 27.00.B0016"),
+        );
+        cells.insert(
+            (feature::UNIFIED_BATTERY, register::BATTERY),
+            vec![0x56, 0x00],
+        ); // 86 %
+        cells.insert(
+            (feature::ADJUSTABLE_DPI, register::DPI_CURRENT),
+            2400u16.to_le_bytes().to_vec(),
+        );
         cells.insert((feature::REPORT_RATE, register::REPORT_RATE), vec![0x01]); // 1 ms
         cells.insert((feature::HIRES_WHEEL, 0x01), vec![0x80, 0x00]); // hires mode on
         cells.insert((feature::ONBOARD_PROFILES, 0x00), vec![0x01]); // On-Board active
@@ -122,6 +134,7 @@ impl FakeDevice {
             serial: "7C61EB01".into(),
             online: true,
             cells,
+            write_count: 0,
         }
     }
 
@@ -133,11 +146,17 @@ impl FakeDevice {
         let mut cells = HashMap::new();
         // DEVICE FW VERSION (0x0003) main application — the solaar dump:
         // "Firmware: U1 12.01.B0203".
-        cells.insert((feature::FW_VERSION, register::FIRMWARE), firmware_cell("U1 12.01.B0203"));
+        cells.insert(
+            (feature::FW_VERSION, register::FIRMWARE),
+            firmware_cell("U1 12.01.B0203"),
+        );
         // 10-band EQ, all flat (the dump: {0:0 .. 9:0}).
         cells.insert((feature::EQUALIZER, 0x00), vec![0u8; 10]);
         cells.insert((feature::SIDETONE, 0x00), vec![0x00]); // sidetone 0
-        cells.insert((feature::ADC_MEASUREMENT, register::BATTERY), vec![0x56, 0x00]); // 86 %
+        cells.insert(
+            (feature::ADC_MEASUREMENT, register::BATTERY),
+            vec![0x56, 0x00],
+        ); // 86 %
         Self {
             kind: DeviceKind::ProX,
             // The dump reports an empty serial for the PRO X (Unit ID FFFFFFFF);
@@ -145,6 +164,7 @@ impl FakeDevice {
             serial: "046D0ABA".into(),
             online: true,
             cells,
+            write_count: 0,
         }
     }
 
@@ -156,8 +176,14 @@ impl FakeDevice {
         let mut cells = HashMap::new();
         // DEVICE FW VERSION (0x0003) main application — the solaar dump:
         // "Firmware: MPK 09.04.B0042".
-        cells.insert((feature::FW_VERSION, register::FIRMWARE), firmware_cell("MPK 09.04.B0042"));
-        cells.insert((feature::BATTERY_VOLTAGE, register::BATTERY), vec![0x62, 0x00]); // 98 %
+        cells.insert(
+            (feature::FW_VERSION, register::FIRMWARE),
+            firmware_cell("MPK 09.04.B0042"),
+        );
+        cells.insert(
+            (feature::BATTERY_VOLTAGE, register::BATTERY),
+            vec![0x62, 0x00],
+        ); // 98 %
         cells.insert((feature::BRIGHTNESS, register::BRIGHTNESS), vec![0x32]); // 50
         cells.insert((feature::REPORT_RATE, register::REPORT_RATE), vec![0x01]); // 1 ms
         cells.insert((feature::ONBOARD_PROFILES, 0x00), vec![0x01]); // On-Board active
@@ -168,6 +194,7 @@ impl FakeDevice {
             serial: "407CC33E".into(),
             online: true,
             cells,
+            write_count: 0,
         }
     }
 
@@ -200,6 +227,10 @@ impl Device for FakeDevice {
         self.online
     }
 
+    fn set_online(&mut self, online: bool) {
+        self.online = online;
+    }
+
     fn read(&mut self, feature: u16, register: u8) -> Result<Vec<u8>, DeviceError> {
         if !self.online {
             return Err(DeviceError("device offline".into()));
@@ -207,7 +238,11 @@ impl Device for FakeDevice {
         self.cells
             .get(&(feature, register))
             .cloned()
-            .ok_or_else(|| DeviceError(format!("unknown feature {feature:#06x} register {register:#04x}")))
+            .ok_or_else(|| {
+                DeviceError(format!(
+                    "unknown feature {feature:#06x} register {register:#04x}"
+                ))
+            })
     }
 
     fn write(&mut self, feature: u16, register: u8, data: &[u8]) -> Result<(), DeviceError> {
@@ -215,7 +250,17 @@ impl Device for FakeDevice {
             return Err(DeviceError("device offline".into()));
         }
         self.cells.insert((feature, register), data.to_vec());
+        self.write_count += 1;
         Ok(())
+    }
+}
+
+impl FakeDevice {
+    /// How many writes the Device absorbed (the idempotence observable: a
+    /// repeated Activation must not grow this).
+    #[must_use]
+    pub fn write_count(&self) -> usize {
+        self.write_count
     }
 }
 
@@ -232,10 +277,15 @@ mod tests {
         let batt = d.read(feature::UNIFIED_BATTERY, register::BATTERY).unwrap();
         assert_eq!(batt[0], 86);
         // DPI: the dump shows current 2400 (saved 850).
-        let dpi = d.read(feature::ADJUSTABLE_DPI, register::DPI_CURRENT).unwrap();
+        let dpi = d
+            .read(feature::ADJUSTABLE_DPI, register::DPI_CURRENT)
+            .unwrap();
         assert_eq!(u16::from_le_bytes([dpi[0], dpi[1]]), 2400);
         // Report rate 1 ms.
-        assert_eq!(d.read(feature::REPORT_RATE, register::REPORT_RATE).unwrap(), vec![0x01]);
+        assert_eq!(
+            d.read(feature::REPORT_RATE, register::REPORT_RATE).unwrap(),
+            vec![0x01]
+        );
     }
 
     #[test]
@@ -245,21 +295,15 @@ mod tests {
         // dumped main-application firmware for each managed Device.
         use crate::detection::ids::format_firmware;
         let mut g502x = FakeDevice::g502x();
-        let fw = g502x
-            .read(feature::FW_VERSION, register::FIRMWARE)
-            .unwrap();
+        let fw = g502x.read(feature::FW_VERSION, register::FIRMWARE).unwrap();
         assert_eq!(format_firmware(&fw).as_deref(), Some("MPM 27.00.B0016"));
 
         let mut g915 = FakeDevice::g915();
-        let fw = g915
-            .read(feature::FW_VERSION, register::FIRMWARE)
-            .unwrap();
+        let fw = g915.read(feature::FW_VERSION, register::FIRMWARE).unwrap();
         assert_eq!(format_firmware(&fw).as_deref(), Some("MPK 09.04.B0042"));
 
         let mut pro_x = FakeDevice::pro_x();
-        let fw = pro_x
-            .read(feature::FW_VERSION, register::FIRMWARE)
-            .unwrap();
+        let fw = pro_x.read(feature::FW_VERSION, register::FIRMWARE).unwrap();
         assert_eq!(format_firmware(&fw).as_deref(), Some("U1 12.01.B0203"));
     }
 
@@ -277,8 +321,14 @@ mod tests {
     fn g915_fixture_brightness_and_battery() {
         let mut d = FakeDevice::g915();
         assert_eq!(d.kind(), DeviceKind::G915);
-        assert_eq!(d.read(feature::BATTERY_VOLTAGE, register::BATTERY).unwrap()[0], 98);
-        assert_eq!(d.read(feature::BRIGHTNESS, register::BRIGHTNESS).unwrap(), vec![0x32]);
+        assert_eq!(
+            d.read(feature::BATTERY_VOLTAGE, register::BATTERY).unwrap()[0],
+            98
+        );
+        assert_eq!(
+            d.read(feature::BRIGHTNESS, register::BRIGHTNESS).unwrap(),
+            vec![0x32]
+        );
     }
 
     #[test]
@@ -286,7 +336,10 @@ mod tests {
         let mut d = FakeDevice::g502x().online(false);
         assert!(!d.is_online());
         assert!(d.read(feature::UNIFIED_BATTERY, register::BATTERY).is_err());
-        assert!(d.write(feature::ADJUSTABLE_DPI, register::DPI_CURRENT, &[1, 9]).is_err());
+        assert!(
+            d.write(feature::ADJUSTABLE_DPI, register::DPI_CURRENT, &[1, 9])
+                .is_err()
+        );
     }
 
     #[test]

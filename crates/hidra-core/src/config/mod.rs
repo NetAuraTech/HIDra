@@ -18,7 +18,7 @@
 //! Binding  { profile_id, app_ids: [WM_CLASS] }
 //! Mapping  { input: Key|Button, action: Key|Click|Macro|None }
 //! Macro    { actions: [ { type: press|release, code, delay_ms } ] }
-//! Global   { schema_version, default_profile, bindings[], extension {installed, version}, udev_rule }
+//! Global   { schema_version, default_profile, active_profile, bindings[], extension {installed, version}, udev_rule }
 //! ```
 
 use std::collections::HashMap;
@@ -57,12 +57,12 @@ pub struct Profile {
 
 impl Profile {
     /// A blank, valid Profile (used as the seed for the Default Profile on
-    /// first launch).
+    /// first launch). The name is trimmed and stored as-is.
     #[must_use]
     pub fn new(id: impl Into<String>, name: impl Into<String>, is_default: bool) -> Self {
         Self {
             id: id.into(),
-            name: name.into(),
+            name: name.into().trim().to_string(),
             is_default,
             g915: G915Config::default(),
             g502_x: G502XConfig::default(),
@@ -262,6 +262,12 @@ pub struct GlobalConfig {
     pub schema_version: u32,
     /// The Default Profile id.
     pub default_profile: String,
+    /// The currently **active** Profile id. The Config store is the single
+    /// source of truth (ADR-0004), so the active Profile survives a Core
+    /// restart: the daemon reads it back at startup and re-Activation runs
+    /// against it (ticket #15).
+    #[serde(default = "default_active_profile")]
+    pub active_profile: String,
     /// All Bindings (Profile ↔ app ids).
     #[serde(default)]
     pub bindings: Vec<Binding>,
@@ -277,12 +283,19 @@ impl Default for GlobalConfig {
     fn default() -> Self {
         Self {
             schema_version: SCHEMA_VERSION,
-            default_profile: "default".into(),
+            default_profile: DEFAULT_PROFILE_ID.into(),
+            active_profile: DEFAULT_PROFILE_ID.into(),
             bindings: Vec::new(),
             extension: ExtensionState::default(),
             udev_rule: false,
         }
     }
+}
+
+/// The serde fallback for a `config.json` written before `active_profile`
+/// existed: the Default Profile is active until one is explicitly chosen.
+fn default_active_profile() -> String {
+    DEFAULT_PROFILE_ID.to_string()
 }
 
 /// The well-known Default Profile id.
