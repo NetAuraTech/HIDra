@@ -122,7 +122,14 @@ async fn main() -> anyhow::Result<()> {
             .await
         }
         // T5 — host-side capture: Mapping + Macro engines (ticket #16):
-        Some("capture") => capture().await,
+        Some("capture") => {
+            if is_help_flag(args.get(1)) {
+                capture_help();
+                Ok(())
+            } else {
+                capture().await
+            }
+        }
         Some("mapping") => mapping(
             args.get(1).map(String::as_str),
             args.get(2).map(String::as_str),
@@ -135,7 +142,14 @@ async fn main() -> anyhow::Result<()> {
         ),
         // T6 — device-side remap: G-keys + Button-Spy + guided discovery
         // (ticket #17):
-        Some("discover") => discover().await,
+        Some("discover") => {
+            if is_help_flag(args.get(1)) {
+                discover_help();
+                Ok(())
+            } else {
+                discover().await
+            }
+        }
         Some("gkey") => gkey(
             args.get(1).map(String::as_str),
             args.get(2).map(String::as_str),
@@ -151,6 +165,25 @@ async fn main() -> anyhow::Result<()> {
             "unknown subcommand {other:?} (use `run`, `client <list-profiles|active-profile>`, `devices`, `set-dpi <n>`, `managers`, `profiles <create|list|set-default|delete>`, `profile <use|set-dpi>`, `capture`, `mapping <set|list|remove>`, `macro <add|list|run>`, `discover`, `gkey <set|list|remove>`, or `button <set|list|remove>`)"
         ),
     }
+}
+
+/// Whether an argument is a help flag (`--help` or `-h`).
+fn is_help_flag(arg: Option<&String>) -> bool {
+    matches!(arg.map(String::as_str), Some("--help" | "-h"))
+}
+
+/// `hidra discover --help` — the usage line of the guided discovery command.
+fn discover_help() {
+    println!(
+        "usage: hidra discover  — learn this mouse's Button-Spy slot↔button map (interactive)"
+    );
+}
+
+/// `hidra capture --help` — the usage line of the host-capture daemon command.
+fn capture_help() {
+    println!(
+        "usage: hidra capture  — grab the Devices' evdev nodes and re-inject events via uinput (needs /dev/uinput + the udev rule)"
+    );
 }
 
 /// `hidra devices` — enumerate the Logitech Devices, resolve each one's live
@@ -792,9 +825,10 @@ async fn discover() -> anyhow::Result<()> {
         return Ok(());
     }
 
-    // The live G502 X node + its spy stream.
+    // The live G502 X node + its spy stream (the stream owns the feature —
+    // its listener guard — for as long as this flow runs).
     let node = find_live_g502x_node().await?;
-    let events = remap::real::discover_slots(&node)
+    let stream = remap::real::discover_slots(&node)
         .await
         .map_err(anyhow::Error::msg)?;
     println!("Button-Spy started — press one firmware button at a time.");
@@ -803,7 +837,7 @@ async fn discover() -> anyhow::Result<()> {
     let mut session = DiscoverSession::new();
     let mut last_mask = 0u16;
     loop {
-        let event = tokio::time::timeout(std::time::Duration::from_secs(30), events.recv())
+        let event = tokio::time::timeout(std::time::Duration::from_secs(30), stream.recv())
             .await
             .map_err(|_| anyhow::anyhow!("no button press within 30 s"))?
             .map_err(|_| anyhow::anyhow!("the spy stream closed"))?;
@@ -998,4 +1032,29 @@ fn button(sub: Option<&str>, slot: Option<&str>, action: Option<&str>) -> anyhow
         ),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{capture_help, discover_help, is_help_flag};
+
+    /// The `--help`/`-h` arg matching for `discover`/`capture` (the flags
+    /// must print usage instead of launching the real command). Pure string
+    /// matching — no hardware involved.
+    #[test]
+    fn help_flag_matches_only_help() {
+        assert!(is_help_flag(Some(&"--help".to_string())));
+        assert!(is_help_flag(Some(&"-h".to_string())));
+        assert!(!is_help_flag(Some(&"set".to_string())));
+        assert!(!is_help_flag(Some(&"--Help".to_string())));
+        assert!(!is_help_flag(None));
+    }
+
+    /// The usage printers run without panicking (no output assertion — the
+    /// point is they are total and side-effect-free beyond the one line).
+    #[test]
+    fn usage_printers_run() {
+        discover_help();
+        capture_help();
+    }
 }
