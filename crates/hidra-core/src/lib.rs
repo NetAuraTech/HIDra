@@ -28,4 +28,5 @@ pub mod device;
 pub mod focus;
 pub mod input;
 pub mod profiles;
+pub mod remap;
 pub mod watchdog;

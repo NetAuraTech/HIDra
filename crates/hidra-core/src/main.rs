@@ -25,6 +25,14 @@
 //!   edit the active Profile's standard-key remap table (Config store).
 //! - `macro add <id> <steps>` / `macro list` / `macro run <id>` — manage the
 //!   active Profile's Macros and replay one (Core-only, no UI involved).
+//! - `discover` — the guided Button-Spy discovery (ticket #17): learn the
+//!   G502 X's slot↔button map on this mouse ("press the top side button
+//!   now…") and store it in the Config store. Skipped when a learned map
+//!   already exists (the flow is not re-run).
+//! - `gkey set <G1..G5|M1..M3|MR> <action>` / `gkey list` / `gkey remove <key>`
+//!   — edit the active Profile's G-key remap table (device-side divert).
+//! - `button set <slot> <action>` / `button list` / `button remove <slot>` —
+//!   edit the active Profile's Firmware Button (Button-Spy) remap table.
 //!
 //! These hardware commands open real hidraw nodes and are not run in CI.
 //!
@@ -40,6 +48,9 @@
 //! cargo run -p hidra-core -- capture            # T5 host capture (real hardware)
 //! cargo run -p hidra-core -- mapping set 30 48  # T5 remap KEY_A → KEY_B
 //! cargo run -p hidra-core -- macro run spam     # T5 replay a Macro (Core-only)
+//! cargo run -p hidra-core -- discover           # T6 guided Button-Spy discovery
+//! cargo run -p hidra-core -- gkey set G2 key 48 # T6 G-key divert remap
+//! cargo run -p hidra-core -- button set 5 key 48 # T6 Firmware Button remap
 //! ```
 
 use std::path::PathBuf;
@@ -53,6 +64,9 @@ use hidra_core::db::{self, CoreApi};
 use hidra_core::detection::{self, transport};
 use hidra_core::input::UinputChannel;
 use hidra_core::profiles::{ProfileManager, real};
+use hidra_core::remap::{
+    self, DiscoverSession, GKeyValue, apply_button_mapping, apply_gkey_mapping, discovery_needed,
+};
 use zbus::proxy;
 
 /// The D-Bus coordinates the Core serves (re-used by the `client` subcommand;
@@ -119,9 +133,22 @@ async fn main() -> anyhow::Result<()> {
             args.get(2).map(String::as_str),
             args.get(3).map(String::as_str),
         ),
+        // T6 — device-side remap: G-keys + Button-Spy + guided discovery
+        // (ticket #17):
+        Some("discover") => discover().await,
+        Some("gkey") => gkey(
+            args.get(1).map(String::as_str),
+            args.get(2).map(String::as_str),
+            args.get(3).map(String::as_str),
+        ),
+        Some("button") => button(
+            args.get(1).map(String::as_str),
+            args.get(2).map(String::as_str),
+            args.get(3).map(String::as_str),
+        ),
         Some("run") | None => run().await,
         Some(other) => anyhow::bail!(
-            "unknown subcommand {other:?} (use `run`, `client <list-profiles|active-profile>`, `devices`, `set-dpi <n>`, `managers`, `profiles <create|list|set-default|delete>`, `profile <use|set-dpi>`, `capture`, `mapping <set|list|remove>`, or `macro <add|list|run>`)"
+            "unknown subcommand {other:?} (use `run`, `client <list-profiles|active-profile>`, `devices`, `set-dpi <n>`, `managers`, `profiles <create|list|set-default|delete>`, `profile <use|set-dpi>`, `capture`, `mapping <set|list|remove>`, `macro <add|list|run>`, `discover`, `gkey <set|list|remove>`, or `button <set|list|remove>`)"
         ),
     }
 }
@@ -735,5 +762,240 @@ async fn capture() -> anyhow::Result<()> {
     // Block: the loop ends only when a device disappears or the process dies
     // (the kernel then releases the grabs — ADR-0002's crash guarantee).
     session.run()?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// T6 — device-side remap: G-keys + Button-Spy + guided discovery (ticket #17)
+// ---------------------------------------------------------------------------
+
+/// `hidra discover` — the guided Button-Spy discovery (ticket #17): learn the
+/// G502 X's slot↔button map on **this** mouse. There is no public slot map for
+/// WPID `4099` (research r2 GAP n°2), so the flow asks the user to press one
+/// firmware button at a time and records which spy slot answered.
+///
+/// The learned map is stored in the Config store (`g502_x.slot_map`) and the
+/// flow is **not re-run** afterwards: when a learned map already exists the
+/// command reports it and exits.
+///
+/// Hardware path: the live G502 X's spy stream (`0x8110`) is started and its
+/// held-slot masks fed into the pure [`DiscoverSession`] engine; the CLI owns
+/// the interactive prompts.
+async fn discover() -> anyhow::Result<()> {
+    let manager = ProfileManager::open(config_root());
+    let profile = manager.active()?;
+    if !discovery_needed(&profile.g502_x) {
+        println!(
+            "the slot map of this mouse is already learned ({} slot(s)) — `hidra discover` is not re-run",
+            profile.g502_x.slot_map.len()
+        );
+        return Ok(());
+    }
+
+    // The live G502 X node + its spy stream.
+    let node = find_live_g502x_node().await?;
+    let events = remap::real::discover_slots(&node)
+        .await
+        .map_err(anyhow::Error::msg)?;
+    println!("Button-Spy started — press one firmware button at a time.");
+    println!("(each press is reported as one held-slot mask; Ctrl-C to stop)");
+
+    let mut session = DiscoverSession::new();
+    let mut last_mask = 0u16;
+    loop {
+        let event = tokio::time::timeout(std::time::Duration::from_secs(30), events.recv())
+            .await
+            .map_err(|_| anyhow::anyhow!("no button press within 30 s"))?
+            .map_err(|_| anyhow::anyhow!("the spy stream closed"))?;
+        let mask = match event {
+            hidpp::feature::mouse_button_spy::MouseButtonSpyEvent::Buttons { mask } => mask,
+            // The spy emits only Buttons events today; anything else is ignored.
+            _ => continue,
+        };
+        if mask == last_mask {
+            continue; // the same held state — not a new press
+        }
+        last_mask = mask;
+        match session.on_mask(mask, "the button you just pressed") {
+            remap::DiscoverReport::Learned { slot, prompt } => {
+                println!("{prompt}");
+                println!("  (slot {slot} — type the evdev button code, e.g. 275 for BTN_SIDE)");
+                let line = read_line()?;
+                let button: u16 = line
+                    .trim()
+                    .parse()
+                    .map_err(|_| anyhow::anyhow!("{:?} is not a button code", line.trim()))?;
+                session.name(slot, button);
+                println!("  learned: slot {slot} → button {button}");
+            }
+            remap::DiscoverReport::Retry { slots } => {
+                println!("the report held {slots} slot(s) — press ONE button only");
+            }
+            remap::DiscoverReport::AlreadyLearned { slot } => {
+                println!("slot {slot} is already learned — press a different button");
+            }
+        }
+        // Persist after every learned slot: an interrupted flow keeps what it
+        // learned (the Config store is the single source of truth).
+        if !session.learned().is_empty() {
+            let mut current = manager.active()?;
+            session.clone_learned_into(&mut current.g502_x);
+            manager.store().save_profile(&current)?;
+        }
+    }
+}
+
+/// Read one line from stdin (the interactive prompts' input).
+fn read_line() -> anyhow::Result<String> {
+    use std::io::BufRead;
+    let mut line = String::new();
+    std::io::stdin().lock().read_line(&mut line)?;
+    Ok(line)
+}
+
+/// The live G502 X's node (the same discovery the DPI push uses).
+async fn find_live_g502x_node() -> anyhow::Result<transport::NodeAccess> {
+    // The transport's `find_live_g502x` is private to the detection module;
+    // the CLI reuses the public enumeration + ping path instead.
+    let node = transport::find_live_node(0x4099).await?;
+    Ok(node)
+}
+
+/// `hidra gkey <set|list|remove> [key] [action]` — the active Profile's
+/// G-key remap table (device-side divert, ticket #17). Stored in the Config
+/// store; the divert is re-pushed to the keyboard on every re-Activation
+/// (the keyboard reverts to on-board mode after every re-enumeration).
+fn gkey(sub: Option<&str>, key: Option<&str>, action: Option<&str>) -> anyhow::Result<()> {
+    let manager = ProfileManager::open(config_root());
+    match sub {
+        Some("set") => {
+            let (Some(key), Some(action)) = (key, action) else {
+                anyhow::bail!(
+                    "usage: hidra gkey set <G1..G5|M1..M3|MR> <action>  (action: `key <k>` | `click <b>` | `macro <id>` | `none`)"
+                );
+            };
+            let key = GKeyValue::parse(key).ok_or_else(|| {
+                anyhow::anyhow!("unknown G-key {key:?} (use G1..G5, M1..M3, or MR)")
+            })?;
+            let action = parse_action(action)?;
+            let mut profile = manager.active()?;
+            let _ = apply_gkey_mapping(&mut profile.g915, &key, action);
+            manager.store().save_profile(&profile)?;
+            println!(
+                "gkey: {} → {} (active Profile {})",
+                key,
+                format_action(&profile.g915.gkey_mappings.last().unwrap().action),
+                profile.id
+            );
+        }
+        Some("list") => {
+            let profile = manager.active()?;
+            if profile.g915.gkey_mappings.is_empty() {
+                println!("no G-key mappings in Profile {}", profile.id);
+            }
+            for m in &profile.g915.gkey_mappings {
+                let MappingInput::Button(index) = m.input else {
+                    continue;
+                };
+                let Some(key) = remap::gkey::gkey_value(index) else {
+                    continue;
+                };
+                println!("{key:>3} → {}", format_action(&m.action));
+            }
+        }
+        Some("remove") => {
+            let Some(key) = key else {
+                anyhow::bail!("usage: hidra gkey remove <G1..G5|M1..M3|MR>");
+            };
+            let key = GKeyValue::parse(key).ok_or_else(|| {
+                anyhow::anyhow!("unknown G-key {key:?} (use G1..G5, M1..M3, or MR)")
+            })?;
+            let mut profile = manager.active()?;
+            let index = remap::gkey::gkey_index(&key);
+            let before = profile.g915.gkey_mappings.len();
+            profile
+                .g915
+                .gkey_mappings
+                .retain(|m| m.input != MappingInput::Button(index));
+            if profile.g915.gkey_mappings.len() == before {
+                anyhow::bail!("no mapping for {key}");
+            }
+            manager.store().save_profile(&profile)?;
+            println!("removed the mapping for {key}");
+        }
+        other => anyhow::bail!(
+            "unknown gkey subcommand {other:?} (use `set <key> <action>`, `list`, or `remove <key>`)"
+        ),
+    }
+    Ok(())
+}
+
+/// `hidra button <set|list|remove> [slot] [action]` — the active Profile's
+/// Firmware Button (Button-Spy) remap table (ticket #17). The slot is the
+/// Button-Spy slot number learned by `hidra discover`; the mapping is
+/// re-pushed to the mouse on every re-Activation (it resets on replug).
+fn button(sub: Option<&str>, slot: Option<&str>, action: Option<&str>) -> anyhow::Result<()> {
+    let manager = ProfileManager::open(config_root());
+    match sub {
+        Some("set") => {
+            let (Some(slot), Some(action)) = (slot, action) else {
+                anyhow::bail!(
+                    "usage: hidra button set <slot> <action>  (action: `key <k>` | `click <b>` | `macro <id>` | `none`)"
+                );
+            };
+            let slot: u16 = slot
+                .parse()
+                .map_err(|_| anyhow::anyhow!("slot {slot:?} is not a number"))?;
+            if !(1..=remap::spy::MAX_BUTTONS).contains(&slot) {
+                anyhow::bail!(
+                    "slot {slot} is out of range (1..={})",
+                    remap::spy::MAX_BUTTONS
+                );
+            }
+            let action = parse_action(action)?;
+            let mut profile = manager.active()?;
+            let _ = apply_button_mapping(&mut profile.g502_x, slot, action);
+            manager.store().save_profile(&profile)?;
+            println!(
+                "button: slot {slot} → {} (active Profile {})",
+                format_action(&profile.g502_x.firmware_map.last().unwrap().action),
+                profile.id
+            );
+        }
+        Some("list") => {
+            let profile = manager.active()?;
+            if profile.g502_x.firmware_map.is_empty() {
+                println!("no Firmware Button mappings in Profile {}", profile.id);
+            }
+            for m in &profile.g502_x.firmware_map {
+                let MappingInput::Button(slot) = m.input else {
+                    continue;
+                };
+                println!("slot {slot:>2} → {}", format_action(&m.action));
+            }
+        }
+        Some("remove") => {
+            let Some(slot) = slot else {
+                anyhow::bail!("usage: hidra button remove <slot>");
+            };
+            let slot: u16 = slot
+                .parse()
+                .map_err(|_| anyhow::anyhow!("slot {slot:?} is not a number"))?;
+            let mut profile = manager.active()?;
+            let before = profile.g502_x.firmware_map.len();
+            profile
+                .g502_x
+                .firmware_map
+                .retain(|m| m.input != MappingInput::Button(slot));
+            if profile.g502_x.firmware_map.len() == before {
+                anyhow::bail!("no mapping for slot {slot}");
+            }
+            manager.store().save_profile(&profile)?;
+            println!("removed the mapping for slot {slot}");
+        }
+        other => anyhow::bail!(
+            "unknown button subcommand {other:?} (use `set <slot> <action>`, `list`, or `remove <slot>`)"
+        ),
+    }
     Ok(())
 }

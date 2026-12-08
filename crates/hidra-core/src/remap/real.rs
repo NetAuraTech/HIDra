@@ -1,0 +1,159 @@
+//! The **real-hardware** device-side remap transport (ticket #17): the raw
+//! GKEY divert write, the typed Button-Spy / Onboard-Profiles features, and
+//! the live spy event stream.
+//!
+//! This is the hardware half of [`super`]: it opens real hidraw nodes through
+//! the [`transport`](crate::detection::transport) `NodeAccess` seam and is
+//! **not** exercised in CI (no hidraw in a container) — the decode engines it
+//! drives are unit-tested against the in-memory `Device` fake, and this
+//! adapter is verified on the host (`hidra gkey …`, `hidra button …`,
+//! `hidra discover`).
+//!
+//! # Why two paths
+//!
+//! - The **GKEY divert** (`0x8010` fn `0x20`) has **no typed feature** in
+//!   openlogi-hidpp's registry (`0x8010 "GamingGKeys"` is name-only), so it
+//!   goes through the raw `HidppChannel::send_v20` path — the same way Solaar
+//!   writes it (`write_fnid=0x20`, value `0x01`/`0x00`).
+//! - The **Button-Spy** (`0x8110`) and **Onboard Profiles** (`0x8100`) have
+//!   typed implementations (`MouseButtonSpyFeature`, `OnboardProfilesFeature`)
+//!   reachable via the root feature lookup, so they use the typed API — and
+//!   the spy's event stream rides the feature's own `EmittingFeature::listen()`
+//!   receiver.
+
+use std::sync::Arc;
+
+use hidpp::feature::EmittingFeature;
+use hidpp::feature::mouse_button_spy::{MouseButtonSpyEvent, MouseButtonSpyFeature};
+use hidpp::feature::onboard_profiles::{OnboardMode, OnboardProfilesFeature};
+use hidpp::nibble::U4;
+use hidpp::protocol::v20::{Message, MessageHeader};
+
+use crate::detection::transport::NodeAccess;
+
+use super::gkey::{DIVERT_ON, FN_DIVERT};
+use super::rearm::RearmPush;
+use super::spy::{FEATURE_BUTTON_SPY, FEATURE_ONBOARD_PROFILES};
+
+/// The GKEY feature id (name-only in openlogi-hidpp's registry — the raw path).
+pub const GKEY_FEATURE: u16 = 0x8010;
+
+/// Resolve the feature-table index of feature id `id` on a node (the root
+/// lookup — feature indexes are firmware-dependent, never hardcoded).
+async fn feature_index(node: &NodeAccess, id: u16) -> Option<u8> {
+    let device = hidpp::device::Device::new(Arc::clone(node.channel()), node.device_index)
+        .await
+        .ok()?;
+    device
+        .root()
+        .get_feature(id)
+        .await
+        .ok()
+        .flatten()
+        .map(|info| info.index)
+}
+
+/// Write the GKEY divert (`0x8010` fn `0x20` ← `value`) through the raw
+/// channel path — no typed feature exists for `0x8010` in openlogi-hidpp.
+pub async fn write_gkey_divert(node: &NodeAccess, value: u8) -> Result<(), String> {
+    let index = feature_index(node, GKEY_FEATURE)
+        .await
+        .ok_or_else(|| format!("GKEY {GKEY_FEATURE:#06x} not present on the node"))?;
+    let header = MessageHeader {
+        device_index: node.device_index,
+        feature_index: index,
+        function_id: U4::from_lo(FN_DIVERT),
+        software_id: node.channel().get_sw_id(),
+    };
+    node.channel()
+        .send_v20(Message::Short(header, [value, 0, 0]))
+        .await
+        .map(|_| ())
+        .map_err(|e| format!("GKEY divert write failed: {e}"))
+}
+
+/// The `0x8110` MOUSE BUTTON SPY feature instance on a node, if present.
+pub async fn button_spy(node: &NodeAccess) -> Option<Arc<MouseButtonSpyFeature>> {
+    node.feature::<MouseButtonSpyFeature>().await
+}
+
+/// The `0x8100` ONBOARD PROFILES feature instance on a node, if present.
+pub async fn onboard_profiles(node: &NodeAccess) -> Option<Arc<OnboardProfilesFeature>> {
+    node.feature::<OnboardProfilesFeature>().await
+}
+
+/// Re-arm one Device's device-side remaps over the real transport: the owed
+/// pushes (divert / spy start / spy mapping / host mode) written on the node's
+/// live Channel.
+///
+/// The divert write rides the raw `send_v20` path (no typed `0x8010`
+/// feature); the spy and the mode write use the typed features. Every write
+/// is **unconditional** — all three pieces of state reset on re-enumeration
+/// (research r1-A §1.2, r2 §2.3), and the divert state cannot be read back.
+pub async fn rearm_node(node: &NodeAccess, pushes: &[RearmPush]) -> Result<(), String> {
+    for push in pushes {
+        match push {
+            RearmPush::GkeyDivert => write_gkey_divert(node, DIVERT_ON).await?,
+            RearmPush::SpyStart => {
+                let spy = button_spy(node)
+                    .await
+                    .ok_or_else(|| format!("BUTTON SPY {FEATURE_BUTTON_SPY:#06x} not present"))?;
+                spy.start_spy()
+                    .await
+                    .map_err(|e| format!("spy start failed: {e}"))?;
+            }
+            RearmPush::SpyMapping(mapping) => {
+                let spy = button_spy(node)
+                    .await
+                    .ok_or_else(|| format!("BUTTON SPY {FEATURE_BUTTON_SPY:#06x} not present"))?;
+                spy.set_mapping(mapping)
+                    .await
+                    .map_err(|e| format!("spy mapping write failed: {e}"))?;
+            }
+            RearmPush::SpyHostMode => {
+                let onboard = onboard_profiles(node).await.ok_or_else(|| {
+                    format!("ONBOARD PROFILES {FEATURE_ONBOARD_PROFILES:#06x} not present")
+                })?;
+                onboard
+                    .set_mode(OnboardMode::Host)
+                    .await
+                    .map_err(|e| format!("host-mode write failed: {e}"))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The `hidra discover` guided flow over the real transport: start the spy,
+/// read the held-slot masks the user produces, and learn the slot↔button map
+/// of **this** mouse (the engine half is [`super::discover`], unit-tested).
+///
+/// Returns the live spy event stream; the interactive prompts live in the CLI
+/// (`hidra discover`), which feeds each mask into the pure engine.
+pub async fn discover_slots(
+    node: &NodeAccess,
+) -> Result<async_channel::Receiver<MouseButtonSpyEvent>, String> {
+    let spy = button_spy(node)
+        .await
+        .ok_or_else(|| format!("BUTTON SPY {FEATURE_BUTTON_SPY:#06x} not present"))?;
+    spy.start_spy()
+        .await
+        .map_err(|e| format!("spy start failed: {e}"))?;
+    Ok(spy.listen())
+}
+
+/// Read the spy's current mapping (fn 0x03) — the device's own slot table
+/// (one byte per slot, `0` = disabled). After a replug this reads zeros: the
+/// mapping resets, which is why the re-arm re-pushes it unconditionally.
+pub async fn read_spy_mapping(node: &NodeAccess) -> Result<Vec<u8>, String> {
+    let spy = button_spy(node)
+        .await
+        .ok_or_else(|| format!("BUTTON SPY {FEATURE_BUTTON_SPY:#06x} not present"))?;
+    let count = spy
+        .get_button_count()
+        .await
+        .map_err(|e| format!("spy count read failed: {e}"))?;
+    spy.get_mapping(count)
+        .await
+        .map_err(|e| format!("spy mapping read failed: {e}"))
+}

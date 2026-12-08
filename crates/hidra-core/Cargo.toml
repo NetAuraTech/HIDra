@@ -33,6 +33,10 @@ libc = "0.2"
 hidra-hidpp = { path = "../hidra-hidpp" }
 async-hid.workspace = true
 openlogi-hidpp.workspace = true
+# The spy event stream's receiver type (openlogi-hidpp's `EmittingFeature::listen()`
+# returns an `async_channel::Receiver`; named here so the transport can hand it
+# to the CLI without re-exporting it through the protocol crate).
+async-channel = "2.5"
 
 [dev-dependencies]
 hidra-ui = { path = "../hidra-ui" }

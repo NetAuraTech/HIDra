@@ -169,6 +169,13 @@ impl NodeAccess {
         })
     }
 
+    /// The node's HID++ channel (shared — the clone keeps the read thread
+    /// alive for as long as any user of this node lives).
+    #[must_use]
+    pub fn channel(&self) -> &Arc<HidppChannel> {
+        &self.channel
+    }
+
     /// Ping the node (HID++ 2.0 `GetProtocolVersion`) within [`PING_TIMEOUT`].
     /// `Ok(Some(version))` when it answers (live), `Ok(None)` when dormant or
     /// gone; a transport error also reads as "not live" (a Device on a dead
@@ -189,7 +196,7 @@ impl NodeAccess {
     /// The concrete `CreatableFeature` `F` on this node, from a single root
     /// lookup that resolves its table index and builds the instance there —
     /// `None` when the node does not expose it.
-    async fn feature<F>(&self) -> Option<Arc<F>>
+    pub async fn feature<F>(&self) -> Option<Arc<F>>
     where
         F: hidpp::feature::CreatableFeature + 'static,
     {
@@ -441,15 +448,15 @@ pub async fn set_dpi(n: u16) -> anyhow::Result<(u16, u16)> {
     Ok((written, read_back))
 }
 
-/// Find the G502 X's **live** child node: enumerate, open its (up to two)
-/// child nodes — one per Receiver it is paired to — and keep the one whose ping
-/// answers (the live Channel).
-async fn find_live_g502x() -> anyhow::Result<NodeAccess> {
+/// Find the **live** node of a Logitech product (`product_id`: the WPID for a
+/// paired child node, the USB PID for a wired device): enumerate its candidate
+/// nodes and keep the one whose ping answers (the live Channel).
+pub async fn find_live_node(product_id: u16) -> anyhow::Result<NodeAccess> {
     let backend = HidBackend::default();
     let mut stream = backend.enumerate().await?;
     let mut candidates = Vec::new();
     while let Some(device) = stream.next().await {
-        if device.vendor_id != LOGITECH_VID || device.product_id != 0x4099 {
+        if device.vendor_id != LOGITECH_VID || device.product_id != product_id {
             continue;
         }
         let index = device_index(
@@ -464,7 +471,7 @@ async fn find_live_g502x() -> anyhow::Result<NodeAccess> {
         }
     }
     if candidates.is_empty() {
-        anyhow::bail!("no G502 X child node found (is the mouse paired and present?)");
+        anyhow::bail!("no node found for {product_id:#06x} (is the Device paired and present?)");
     }
     let live = futures::future::join_all(candidates.iter().map(|c| c.ping())).await;
     live.iter()
@@ -472,9 +479,16 @@ async fn find_live_g502x() -> anyhow::Result<NodeAccess> {
         .map(|i| candidates.swap_remove(i))
         .ok_or_else(|| {
             anyhow::anyhow!(
-                "no G502 X Channel is live (the mouse is off, or on a Receiver this host cannot reach)"
+                "no Channel is live for {product_id:#06x} (the Device is off, or on a Receiver this host cannot reach)"
             )
         })
+}
+
+/// Find the G502 X's **live** child node: enumerate, open its (up to two)
+/// child nodes — one per Receiver it is paired to — and keep the one whose ping
+/// answers (the live Channel).
+async fn find_live_g502x() -> anyhow::Result<NodeAccess> {
+    find_live_node(0x4099).await
 }
 
 #[cfg(test)]
