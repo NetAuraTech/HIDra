@@ -18,6 +18,13 @@
 //! - `profile use <id>` — make a Profile active and **push** it to the present
 //!   Devices (idempotent Activation, ticket #15).
 //! - `profile set-dpi <n>` — set the active Profile's mouse DPI and push it.
+//! - `capture` — host-side capture (ticket #16, ADR-0002): grab the managed
+//!   Devices' evdev nodes and re-inject every event via uinput, applying the
+//!   active Profile's Mappings. Requires `/dev/uinput` + the udev rule.
+//! - `mapping set <key> <action>` / `mapping list` / `mapping remove <key>` —
+//!   edit the active Profile's standard-key remap table (Config store).
+//! - `macro add <id> <steps>` / `macro list` / `macro run <id>` — manage the
+//!   active Profile's Macros and replay one (Core-only, no UI involved).
 //!
 //! These hardware commands open real hidraw nodes and are not run in CI.
 //!
@@ -30,14 +37,21 @@
 //! cargo run -p hidra-core -- managers           # T3 competing-manager detection
 //! cargo run -p hidra-core -- profiles list      # T4 Profile management
 //! cargo run -p hidra-core -- profile use racing # T4 Activation (real hardware)
+//! cargo run -p hidra-core -- capture            # T5 host capture (real hardware)
+//! cargo run -p hidra-core -- mapping set 30 48  # T5 remap KEY_A → KEY_B
+//! cargo run -p hidra-core -- macro run spam     # T5 replay a Macro (Core-only)
 //! ```
 
 use std::path::PathBuf;
 
 use hidpp::protocol::ProtocolVersion;
-use hidra_core::config::default_root;
+use hidra_core::capture::CaptureSession;
+use hidra_core::config::{
+    Macro, MacroAction, MacroActionKind, Mapping, MappingAction, MappingInput, default_root,
+};
 use hidra_core::db::{self, CoreApi};
 use hidra_core::detection::{self, transport};
+use hidra_core::input::UinputChannel;
 use hidra_core::profiles::{ProfileManager, real};
 use zbus::proxy;
 
@@ -93,9 +107,21 @@ async fn main() -> anyhow::Result<()> {
             )
             .await
         }
+        // T5 — host-side capture: Mapping + Macro engines (ticket #16):
+        Some("capture") => capture().await,
+        Some("mapping") => mapping(
+            args.get(1).map(String::as_str),
+            args.get(2).map(String::as_str),
+            args.get(3).map(String::as_str),
+        ),
+        Some("macro") => macro_cmd(
+            args.get(1).map(String::as_str),
+            args.get(2).map(String::as_str),
+            args.get(3).map(String::as_str),
+        ),
         Some("run") | None => run().await,
         Some(other) => anyhow::bail!(
-            "unknown subcommand {other:?} (use `run`, `client <list-profiles|active-profile>`, `devices`, `set-dpi <n>`, `managers`, `profiles <create|list|set-default|delete>`, or `profile <use|set-dpi>`)"
+            "unknown subcommand {other:?} (use `run`, `client <list-profiles|active-profile>`, `devices`, `set-dpi <n>`, `managers`, `profiles <create|list|set-default|delete>`, `profile <use|set-dpi>`, `capture`, `mapping <set|list|remove>`, or `macro <add|list|run>`)"
         ),
     }
 }
@@ -358,5 +384,356 @@ async fn profile(sub: Option<&str>, arg: Option<&str>) -> anyhow::Result<()> {
             anyhow::bail!("unknown profile subcommand {other:?} (use `use <id>` or `set-dpi <n>`)")
         }
     }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// T5 — host-side capture: Mapping + Macro engines (ticket #16)
+// ---------------------------------------------------------------------------
+
+/// Parse a key argument: a decimal evdev code (`30`) or a well-known name
+/// (`KEY_A`, `A`, `BTN_LEFT`). The evdev code space is what the Mapping
+/// engine and the uinput reinjection speak.
+fn parse_key(arg: &str) -> anyhow::Result<u16> {
+    if let Ok(code) = arg.parse::<u16>() {
+        return Ok(code);
+    }
+    let name = arg.to_ascii_uppercase();
+    let name = name.strip_prefix("KEY_").unwrap_or(&name);
+    let code = match name {
+        "A" => 30,
+        "B" => 48,
+        "C" => 46,
+        "ENTER" => 28,
+        "ESC" | "ESCAPE" => 1,
+        "SPACE" => 57,
+        "TAB" => 15,
+        "SUPER" | "LEFTMETA" | "META" => 125,
+        "LCTRL" | "LEFTCTRL" => 29,
+        "LALT" | "LEFTALT" => 56,
+        "GRAVE" => 41,
+        "MINUS" => 12,
+        "EQUAL" => 13,
+        other => {
+            // BTN_LEFT-style names: strip the BTN_ prefix and look the raw
+            // code up in the small well-known table.
+            let bare = other.strip_prefix("BTN_").unwrap_or(other);
+            match bare {
+                "LEFT" => 272,
+                "RIGHT" => 273,
+                "MIDDLE" => 274,
+                _ => anyhow::bail!(
+                    "unknown key {arg:?} (use a decimal evdev code or a name like A, KEY_A, BTN_LEFT)"
+                ),
+            }
+        }
+    };
+    Ok(code)
+}
+
+/// Parse a Mapping action argument: `key <k>`, `click <b>`, `macro <id>`, or
+/// `none`.
+fn parse_action(arg: &str) -> anyhow::Result<MappingAction> {
+    let (kind, rest) = arg
+        .split_once(' ')
+        .map(|(k, r)| (k, r.trim()))
+        .unwrap_or((arg, ""));
+    match kind.to_ascii_lowercase().as_str() {
+        "key" => {
+            let code = parse_key(rest)?;
+            Ok(MappingAction::Key { code })
+        }
+        "click" => {
+            let button = parse_key(rest)?;
+            Ok(MappingAction::Click { button })
+        }
+        "macro" => {
+            if rest.is_empty() {
+                anyhow::bail!("usage: mapping set <key> macro <macro-id>");
+            }
+            Ok(MappingAction::Macro {
+                id: rest.to_string(),
+            })
+        }
+        "none" => Ok(MappingAction::None),
+        other => anyhow::bail!(
+            "unknown action {other:?} (use `key <k>`, `click <b>`, `macro <id>`, or `none`)"
+        ),
+    }
+}
+
+/// Render a [`MappingAction`] for the CLI listing.
+fn format_action(action: &MappingAction) -> String {
+    match action {
+        MappingAction::Key { code } => format!("key {code}"),
+        MappingAction::Click { button } => format!("click {button}"),
+        MappingAction::Macro { id } => format!("macro {id}"),
+        MappingAction::None => "none".into(),
+    }
+}
+
+/// `hidra mapping <set|list|remove> [key] [action]` — the active Profile's
+/// standard-key remap table (host-side capture, ticket #16). Stored in the
+/// Config store (the single source of truth); the running capture picks the
+/// new table up on its next start (the engine is built from the store at
+/// capture time).
+fn mapping(sub: Option<&str>, arg: Option<&str>, arg2: Option<&str>) -> anyhow::Result<()> {
+    let manager = ProfileManager::open(config_root());
+    match sub {
+        Some("set") => {
+            let (Some(key), Some(action)) = (arg, arg2) else {
+                anyhow::bail!(
+                    "usage: hidra mapping set <key> <action>  (action: `key <k>` | `click <b>` | `macro <id>` | `none`)"
+                );
+            };
+            let code = parse_key(key)?;
+            let action = parse_action(action)?;
+            let mut profile = manager.active()?;
+            // Replace an existing mapping for the same input, else append.
+            profile
+                .g915
+                .key_mappings
+                .retain(|m| m.input != MappingInput::Key(code));
+            let rendered = format_action(&action);
+            profile.g915.key_mappings.push(Mapping {
+                input: MappingInput::Key(code),
+                action,
+            });
+            manager.store().save_profile(&profile)?;
+            println!(
+                "mapping: key {} → {} (active Profile {})",
+                key, rendered, profile.id
+            );
+        }
+        Some("list") => {
+            let profile = manager.active()?;
+            if profile.g915.key_mappings.is_empty() {
+                println!("no key mappings in Profile {}", profile.id);
+            }
+            for m in &profile.g915.key_mappings {
+                let code = match m.input {
+                    MappingInput::Key(c) | MappingInput::Button(c) => c,
+                };
+                println!("key {code:>3} → {}", format_action(&m.action));
+            }
+        }
+        Some("remove") => {
+            let Some(key) = arg else {
+                anyhow::bail!("usage: hidra mapping remove <key>");
+            };
+            let code = parse_key(key)?;
+            let mut profile = manager.active()?;
+            let before = profile.g915.key_mappings.len();
+            profile
+                .g915
+                .key_mappings
+                .retain(|m| m.input != MappingInput::Key(code));
+            if profile.g915.key_mappings.len() == before {
+                anyhow::bail!("no mapping for key {key:?}");
+            }
+            manager.store().save_profile(&profile)?;
+            println!("removed the mapping for key {key}");
+        }
+        other => anyhow::bail!(
+            "unknown mapping subcommand {other:?} (use `set <key> <action>`, `list`, or `remove <key>`)"
+        ),
+    }
+    Ok(())
+}
+
+/// `hidra macro <add|list|run> [id] [steps]` — the active Profile's Macros
+/// (ordered press/release + delays) and their Core-only replay.
+///
+/// Steps are `<press|release>:<code>[@<delay-ms>]`, comma-separated, e.g.
+/// `macro add spam "press:30,release:30@80,press:48,release:48@80"`.
+fn macro_cmd(sub: Option<&str>, id: Option<&str>, steps: Option<&str>) -> anyhow::Result<()> {
+    let manager = ProfileManager::open(config_root());
+    match sub {
+        Some("add") => {
+            let (Some(id), Some(steps)) = (id, steps) else {
+                anyhow::bail!(
+                    "usage: hidra macro add <id> <steps>  (steps: `press|release:<code>[@<delay-ms>]`, comma-separated)"
+                );
+            };
+            let actions = parse_macro_steps(steps)?;
+            let mut profile = manager.active()?;
+            let n = actions.len();
+            profile.macros.insert(id.to_string(), Macro { actions });
+            manager.store().save_profile(&profile)?;
+            println!("macro {id:?}: {n} actions (active Profile {})", profile.id);
+        }
+        Some("list") => {
+            let profile = manager.active()?;
+            if profile.macros.is_empty() {
+                println!("no macros in Profile {}", profile.id);
+            }
+            let mut ids: Vec<_> = profile.macros.keys().collect();
+            ids.sort();
+            for id in ids {
+                let m = &profile.macros[id];
+                let steps: Vec<String> = m
+                    .actions
+                    .iter()
+                    .map(|a| {
+                        let kind = match a.kind {
+                            MacroActionKind::Press => "press",
+                            MacroActionKind::Release => "release",
+                        };
+                        format!("{kind}:{}@{}", a.code, a.delay_ms)
+                    })
+                    .collect();
+                println!("{id}: {}", steps.join(","));
+            }
+        }
+        Some("run") => {
+            let Some(id) = id else {
+                anyhow::bail!("usage: hidra macro run <id>");
+            };
+            let profile = manager.active()?;
+            let macro_ = profile
+                .macros
+                .get(id)
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("no Macro {id:?} in Profile {}", profile.id))?;
+            // Core-only replay: no UI involved — the Macro fires through
+            // uinput directly (the same path the capture loop takes when a
+            // Mapping triggers it). The virtual device declares every key
+            // code the Macro uses (an undeclared code is dropped by the
+            // kernel).
+            let mut keys = evdev::AttributeSet::<evdev::KeyCode>::default();
+            for action in &macro_.actions {
+                keys.insert(evdev::KeyCode::new(action.code));
+            }
+            let mut channel = UinputChannel::keyboard_with_keys("hidra-macro", &keys)?;
+            let session = CaptureSession::<UinputChannel>::new(vec![], profile.macros.clone());
+            let n = session.replay_macro(&macro_, &mut channel)?;
+            println!("macro {id:?}: replayed {n} actions via uinput");
+        }
+        other => anyhow::bail!(
+            "unknown macro subcommand {other:?} (use `add <id> <steps>`, `list`, or `run <id>`)"
+        ),
+    }
+    Ok(())
+}
+
+/// Parse a Macro's steps string (`press:30,release:30@80,…`) into actions.
+fn parse_macro_steps(steps: &str) -> anyhow::Result<Vec<MacroAction>> {
+    steps
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|step| {
+            let (kind, rest) = step.split_once(':').ok_or_else(|| {
+                anyhow::anyhow!("bad step {step:?} (use `press|release:<code>[@<delay-ms>]`)")
+            })?;
+            let kind = match kind.to_ascii_lowercase().as_str() {
+                "press" => MacroActionKind::Press,
+                "release" => MacroActionKind::Release,
+                other => anyhow::bail!("bad step kind {other:?} (use `press` or `release`)"),
+            };
+            let (code_part, delay_part) = match rest.split_once('@') {
+                Some((c, d)) => (c, Some(d)),
+                None => (rest, None),
+            };
+            let code = parse_key(code_part)?;
+            let delay_ms = match delay_part {
+                Some(d) => d
+                    .parse::<u32>()
+                    .map_err(|_| anyhow::anyhow!("bad delay {d:?} in step {step:?}"))?,
+                None => 0,
+            };
+            Ok(MacroAction {
+                kind,
+                code,
+                delay_ms,
+            })
+        })
+        .collect()
+}
+
+/// `hidra capture` — the host-side capture daemon path (ticket #16,
+/// ADR-0002): grab the managed Devices' evdev nodes, re-inject every event
+/// via uinput, applying the active Profile's Mappings.
+///
+/// Requires `/dev/uinput` and the `70-hidra.rules` uaccess ACLs (ADR-0006);
+/// without them this command reports the exact fix and exits — it never
+/// half-captures.
+async fn capture() -> anyhow::Result<()> {
+    use hidra_core::capture::{nodes, open_grabbed, session_from_profile};
+    use hidra_core::input::UinputChannel;
+
+    // The reinjection side first: without /dev/uinput there is nothing to
+    // capture for (grabbing without reinjecting would swallow the input).
+    if std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/uinput")
+        .is_err()
+    {
+        anyhow::bail!(
+            "cannot open /dev/uinput — install the udev rule (the single sudo):\n  \
+             sudo install -Dm 0644 packaging/udev/70-hidra.rules /etc/udev/rules.d/\n  \
+             sudo udevadm control --reload-rules && sudo udevadm trigger"
+        );
+    }
+
+    let manager = ProfileManager::open(config_root());
+    let profile = manager.active()?;
+
+    // The capture targets: the managed Devices' event nodes (the G915's
+    // keyboard — its standard keys have no HID++ remap route — and the G502
+    // X's pointer node(s)).
+    let found = nodes::enumerate_captured_nodes(&nodes::dev_input_dir());
+    if found.is_empty() {
+        anyhow::bail!(
+            "no captured Logitech Devices found under /dev/input (is the udev rule installed?)"
+        );
+    }
+    let mut devices = Vec::new();
+    for node in &found {
+        println!(
+            "capturing {} ({}) as {}",
+            node.path.display(),
+            node.name,
+            if node.is_keyboard {
+                "keyboard"
+            } else {
+                "pointer"
+            }
+        );
+        devices.push((open_grabbed(&node.path)?, node.is_keyboard));
+    }
+
+    // Each captured device gets its OWN uinput device mirroring its
+    // capabilities (r1-B §2.2): a mirrored keyboard for the keyboard node, a
+    // mirrored mouse for the pointer node — plus the key codes the device's
+    // Mappings inject.
+    let mut session = match session_from_profile(devices, &profile, |device, extra| {
+        let name = device.name().unwrap_or("hidra");
+        let mut keys: evdev::AttributeSet<evdev::KeyCode> = device
+            .supported_keys()
+            .map(|k| k.iter().collect())
+            .unwrap_or_default();
+        for code in extra.iter() {
+            keys.insert(code);
+        }
+        let axes: evdev::AttributeSet<evdev::RelativeAxisCode> = device
+            .supported_relative_axes()
+            .map(|a| a.iter().collect())
+            .unwrap_or_default();
+        UinputChannel::with_capabilities(&format!("hidra-{name}"), &keys, &axes)
+    }) {
+        Some(s) => s,
+        None => anyhow::bail!("cannot create the uinput reinjection device(s)"),
+    };
+    println!(
+        "capture: {} Mapping(s), {} Macro(s) from Profile {} — every event is re-injected via uinput",
+        profile.g915.key_mappings.len() + profile.g502_x.mappings.len(),
+        profile.macros.len(),
+        profile.id
+    );
+    // Block: the loop ends only when a device disappears or the process dies
+    // (the kernel then releases the grabs — ADR-0002's crash guarantee).
+    session.run()?;
     Ok(())
 }

@@ -20,6 +20,7 @@
 //! ADR-0004): Profile / G915 / G502 X / PRO X / Binding / Mapping / Macro types
 //! persisted as JSON under `~/.config/hidra/` with atomic writes.
 
+pub mod capture;
 pub mod config;
 pub mod db;
 pub mod detection;

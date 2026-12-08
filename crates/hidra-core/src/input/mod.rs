@@ -19,8 +19,7 @@
 
 use std::io;
 
-use evdev::InputEvent;
-use evdev::uinput::VirtualDevice;
+use evdev::{AttributeSet, InputEvent, KeyCode, RelativeAxisCode, uinput::VirtualDevice};
 
 /// Error returned by an [`InputChannel`] reinjection.
 #[derive(Debug, thiserror::Error)]
@@ -45,18 +44,56 @@ pub trait InputChannel {
 /// The real uinput backend: a virtual input device the Core emits events into.
 ///
 /// Requires write access to `/dev/uinput` (granted by the `70-hidra.rules`
-/// udev `uaccess`, ADR-0006). Constructed on demand (T1 keeps this a skeleton;
-/// the grab/reinjection loop is P4).
+/// udev `uaccess`, ADR-0006). The virtual device **mirrors the captured
+/// device's capabilities** (key codes, relative axes, `MSC_SCAN`): the
+/// reinjection path forwards *every* event (ADR-0002), so the virtual device
+/// must declare every type the source emits — a KEY the kernel did not announce
+/// is silently dropped, and a MISC (`MSC_SCAN`) the virtual device did not
+/// declare fails the write. Per r1-B §2.2 the reinjector mimes the physical
+/// device rather than a generic one.
 pub struct UinputChannel {
     device: VirtualDevice,
 }
 
 impl UinputChannel {
-    /// Create (attach) the virtual input device. Fails if `/dev/uinput` is not
-    /// writable — the caller should degrade (ADR-0006), not crash.
+    /// Create (attach) the virtual input device named `name`, declaring the
+    /// given capabilities. Fails if `/dev/uinput` is not writable — the caller
+    /// should degrade (ADR-0006), not crash.
+    ///
+    /// `MSC_SCAN` is always declared: real keyboards prepend one `MSC_SCAN`
+    /// (MISC) event before each `EV_KEY`, and the capture path forwards every
+    /// event untouched except the mapped ones — so the virtual device must
+    /// declare every event type the source emits.
+    pub fn with_capabilities(
+        name: &str,
+        keys: &AttributeSet<KeyCode>,
+        relative_axes: &AttributeSet<RelativeAxisCode>,
+    ) -> io::Result<Self> {
+        let mut msc = AttributeSet::default();
+        msc.insert(evdev::MiscCode::MSC_SCAN);
+        let device = VirtualDevice::builder()?
+            .name(name)
+            .with_keys(keys)?
+            .with_relative_axes(relative_axes)?
+            .with_msc(&msc)?
+            .build()?;
+        Ok(Self { device })
+    }
+
+    /// A plain virtual device with no declared capabilities (the T1 skeleton
+    /// constructor — kept for call sites that only emit `EV_SYN`-terminated
+    /// smoke events). Prefer [`Self::with_capabilities`] for capture.
     pub fn new(name: &str) -> io::Result<Self> {
         let device = VirtualDevice::builder()?.name(name).build()?;
         Ok(Self { device })
+    }
+
+    /// A virtual keyboard that declares `keys` (plus the full standard key
+    /// set is *not* assumed — only what is passed). Used by the Macro replay
+    /// path: the Macro's key codes are declared so the kernel does not drop
+    /// the injected events.
+    pub fn keyboard_with_keys(name: &str, keys: &AttributeSet<KeyCode>) -> io::Result<Self> {
+        Self::with_capabilities(name, keys, &AttributeSet::default())
     }
 }
 
