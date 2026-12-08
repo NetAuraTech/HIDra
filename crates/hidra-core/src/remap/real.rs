@@ -124,22 +124,60 @@ pub async fn rearm_node(node: &NodeAccess, pushes: &[RearmPush]) -> Result<(), S
     Ok(())
 }
 
+/// The live spy event stream of one `hidra discover` run: the feature's
+/// receiver **plus** the `Arc<MouseButtonSpyFeature>` that owns it.
+///
+/// The feature's `EventSource` holds a `MessageListenerGuard` that keeps the
+/// report listener registered on the channel — while it lives. Dropping the
+/// feature unregisters the listener and every receiver it handed out goes
+/// silent, so the stream and the feature must die together. Owning both in one
+/// struct makes that pairing a compile-time guarantee: no caller can hold the
+/// receiver without keeping the listener (and its guard) alive.
+pub struct DiscoverStream {
+    events: async_channel::Receiver<MouseButtonSpyEvent>,
+    /// Keeps the listener guard (and the feature's cache entry) alive for as
+    /// long as `events` is usable. Field name marks it as a lifetime anchor.
+    _spy: Arc<MouseButtonSpyFeature>,
+}
+
+impl DiscoverStream {
+    /// Receive the next decoded spy event (same semantics as
+    /// [`async_channel::Receiver::recv`]: errors once every sender is gone).
+    pub fn recv(&self) -> async_channel::Recv<'_, MouseButtonSpyEvent> {
+        self.events.recv()
+    }
+}
+
 /// The `hidra discover` guided flow over the real transport: start the spy,
 /// read the held-slot masks the user produces, and learn the slot↔button map
 /// of **this** mouse (the engine half is [`super::discover`], unit-tested).
 ///
-/// Returns the live spy event stream; the interactive prompts live in the CLI
-/// (`hidra discover`), which feeds each mask into the pure engine.
-pub async fn discover_slots(
-    node: &NodeAccess,
-) -> Result<async_channel::Receiver<MouseButtonSpyEvent>, String> {
+/// Returns the live spy event stream (a [`DiscoverStream`] that keeps the
+/// feature — and thus its listener guard — alive); the interactive prompts
+/// live in the CLI (`hidra discover`), which feeds each mask into the pure
+/// engine.
+///
+/// # Why the stream owns the feature
+///
+/// [`NodeAccess::feature`] builds the typed instance on a throwaway
+/// `hidpp::device::Device`, whose feature cache dies with it — the returned
+/// `Arc` is the only thing keeping the instance (and its
+/// `MessageListenerGuard`) registered. Returning only the receiver used to
+/// drop that `Arc` here, unregistering the listener at once: the returned
+/// receiver never saw a single event and `hidra discover` failed with "the spy
+/// stream closed" on real hardware. The write paths ([`rearm_node`]) are not
+/// affected — they finish their writes before the feature drops.
+pub async fn discover_slots(node: &NodeAccess) -> Result<DiscoverStream, String> {
     let spy = button_spy(node)
         .await
         .ok_or_else(|| format!("BUTTON SPY {FEATURE_BUTTON_SPY:#06x} not present"))?;
     spy.start_spy()
         .await
         .map_err(|e| format!("spy start failed: {e}"))?;
-    Ok(spy.listen())
+    Ok(DiscoverStream {
+        events: spy.listen(),
+        _spy: spy,
+    })
 }
 
 /// Read the spy's current mapping (fn 0x03) — the device's own slot table
