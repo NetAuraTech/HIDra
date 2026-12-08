@@ -46,3 +46,22 @@ KERNEL=="uinput", TAG+="uaccess", OPTIONS+="static_node=uinput"
 # from OpenLogi). Same two transport matchers as the hidraw block above.
 SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_MOUSE}=="1", ATTRS{idVendor}=="046d", TAG+="uaccess"
 SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_MOUSE}=="1", KERNELS=="*:046D:*", TAG+="uaccess"
+
+# Logitech keyboard event nodes (evdev) — the grab side of host-side capture
+# (ADR-0002): standard keys have no HID++ remap route, so the Core must open
+# and exclusively grab the G915's keyboard node to remap them and re-inject
+# every event via uinput.
+#
+# The pointer scoping above is preserved: this block does NOT make keystrokes
+# "readable session-wide". It grants the *active-seat* user (the `uaccess`
+# ACL — the very user who owns the keyboard and runs the Core) access for
+# capture, and the grab itself is exclusive: while the Core holds it, no other
+# client (compositor included) sees the raw events — the OS only ever sees
+# the Core's re-injection. The distinction r1-B §1.4 draws is between a
+# session-wide *read* grant (MODE 0666 / a broad group — rejected) and this
+# ACL: the node stays 0660 root:<seat-user>, exactly like the pointer nodes
+# above. Scoped to the two managed G915 products (wired c33e / wireless 407C)
+# via the same `ATTRS` transport matcher as the hidraw block — not to every
+# 046d keyboard.
+SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_KEYBOARD}=="1", ATTRS{idVendor}=="046d", ATTRS{idProduct}=="c33e", TAG+="uaccess"
+SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_KEYBOARD}=="1", ATTRS{idVendor}=="046d", ATTRS{idProduct}=="407c", TAG+="uaccess"
