@@ -33,6 +33,10 @@ libc = "0.2"
 hidra-hidpp = { path = "../hidra-hidpp" }
 async-hid.workspace = true
 openlogi-hidpp.workspace = true
+# The bundled GNOME Shell extension artifact + the focus D-Bus contract
+# (ticket #18): the Core auto-installs the extension and its FocusProvider
+# backend binds to the contract this crate owns.
+hidra-ext = { path = "../hidra-ext" }
 # The spy event stream's receiver type (openlogi-hidpp's `EmittingFeature::listen()`
 # returns an `async_channel::Receiver`; named here so the transport can hand it
 # to the CLI without re-exporting it through the protocol crate).

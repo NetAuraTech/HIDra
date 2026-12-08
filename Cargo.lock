@@ -403,6 +403,7 @@ dependencies = [
  "async-hid",
  "evdev",
  "futures",
+ "hidra-ext",
  "hidra-hidpp",
  "hidra-ui",
  "libc",

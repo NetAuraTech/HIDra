@@ -14,11 +14,12 @@
 //! and smoke script use [`serve`]).
 
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use zbus::{DBusError, interface};
 
 use crate::config::{ConfigStore, GlobalConfig};
+use crate::focus::{PerAppState, SharedFocusState};
 
 /// The Core's well-known D-Bus bus name (`Type=dbus` / `BusName=` contract).
 pub const BUS_NAME: &str = "net.netauratech.hidra1";
@@ -56,12 +57,20 @@ impl CoreError {
 }
 
 /// The Core's D-Bus API state: the Config store plus the runtime active
-/// Profile id.
+/// Profile id, the focus state, and the per-app switching state.
 pub struct CoreApi {
     store: Mutex<ConfigStore>,
     /// The active Profile id (runtime mirror of the Config store's
     /// `active_profile` — the store is the source of truth, ticket #15).
     active: Mutex<Option<String>>,
+    /// The last focused WM_CLASS the focus task saw (ticket #18 — the UI
+    /// reports what per-app switching last resolved).
+    focus: SharedFocusState,
+    /// The per-app switching state (ticket #18, ADR-0003): `Active` while the
+    /// extension is reachable, `ExtensionRequired` with its install hint when
+    /// it is missing/disabled. Shared with the daemon's focus task, which
+    /// moves it as the extension's reachability changes.
+    per_app: Arc<Mutex<PerAppState>>,
 }
 
 #[interface(name = "net.netauratech.hidra1")]
@@ -94,6 +103,24 @@ impl CoreApi {
         };
         Ok(self.active_id(&global))
     }
+
+    /// The per-app switching state (ticket #18, ADR-0003): the UI's Profiles
+    /// tab shows its "extension required" banner + install button from this.
+    /// `Ok(true)` = per-app switching is live; `Ok(false)` = the extension is
+    /// required (the Default Profile stays active) with the install hint.
+    async fn get_per_app_state(&self) -> Result<(bool, String), CoreError> {
+        Ok(match &*self.per_app.lock().unwrap() {
+            PerAppState::Active => (true, String::new()),
+            PerAppState::ExtensionRequired { install_hint } => (false, install_hint.clone()),
+        })
+    }
+
+    /// The last focused WM_CLASS the focus task saw (ticket #18): `""` before
+    /// the first focus event or when focus was lost; the observable the
+    /// end-to-end switching test re-reads after driving a focus change.
+    async fn get_focused_app(&self) -> Result<String, CoreError> {
+        Ok(self.focus.last().flatten().unwrap_or_default())
+    }
 }
 
 impl CoreApi {
@@ -105,20 +132,52 @@ impl CoreApi {
         let api = Self {
             store: Mutex::new(store),
             active: Mutex::new(None),
+            focus: Arc::new(crate::focus::FocusState::default()),
+            per_app: Arc::new(Mutex::new(PerAppState::ExtensionRequired {
+                install_hint: String::new(),
+            })),
         };
         api.seed_default();
         api
     }
 
-    /// The active Profile id: the runtime mirror when set, else the Config
-    /// store's persisted `active_profile` (the source of truth — it survives a
-    /// Core restart, ticket #15), else the Default Profile.
+    /// Build the API over a Config store rooted at `root` **and** a shared
+    /// focus state: the daemon's focus task records every focus change into
+    /// it, and `GetFocusedApp` reports it (ticket #18 end-to-end observable).
+    #[must_use]
+    pub fn with_focus_state(root: impl Into<PathBuf>, focus: SharedFocusState) -> Self {
+        let mut api = Self::new(root);
+        api.focus = focus;
+        api
+    }
+
+    /// The shared per-app switching state handle (ticket #18): the daemon's
+    /// focus task holds it and moves it as the extension's reachability
+    /// changes — `Active` once the probe succeeds, `ExtensionRequired` with
+    /// its install hint when the extension is missing/disabled (ADR-0003
+    /// degradation — the UI shows the install affordance).
+    #[must_use]
+    pub fn per_app_state(&self) -> Arc<Mutex<PerAppState>> {
+        Arc::clone(&self.per_app)
+    }
+
+    /// Set the per-app switching state (ticket #18): the daemon sets
+    /// `Active` once the extension probe succeeds, and
+    /// `ExtensionRequired { install_hint }` when it is missing/disabled
+    /// (ADR-0003 degradation — the UI shows the install affordance).
+    pub fn set_per_app_state(&self, state: PerAppState) {
+        *self.per_app.lock().unwrap() = state;
+    }
+
+    /// The active Profile id: the Config store's persisted `active_profile`
+    /// (the source of truth — it survives a Core restart, ticket #15, and it
+    /// is what the Activation runtime's app-switch trigger moves on every
+    /// focus change, ticket #18). The runtime mirror only stands in when the
+    /// store cannot be read.
     fn active_id(&self, global: &GlobalConfig) -> String {
-        self.active
-            .lock()
-            .unwrap()
-            .clone()
-            .unwrap_or_else(|| global.active_profile.clone())
+        // The mirror is kept coherent by `set_active`; the store wins because
+        // the Activation runtime (the app-switch trigger) persists through it.
+        global.active_profile.clone()
     }
 
     /// On first launch, persist the Default Profile if it is missing, then
