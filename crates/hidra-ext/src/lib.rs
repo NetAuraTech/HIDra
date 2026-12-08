@@ -46,9 +46,7 @@ pub const FOCUS_CHANGED_SIGNAL: &str = "FocusedWmClassChanged";
 /// extension's bus name.
 #[must_use]
 pub fn focus_service_file() -> String {
-    format!(
-        "[D-Bus]\nName={FOCUS_BUS_NAME}\nExec=\n"
-    )
+    format!("[D-Bus]\nName={FOCUS_BUS_NAME}\nExec=\n")
 }
 
 /// The GNOME extension `metadata.json`. The shell-version range tracks the

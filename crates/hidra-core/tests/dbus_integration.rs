@@ -124,11 +124,7 @@ async fn core_serves_dbus_and_the_ui_proxy_reads_it() {
 
     // First launch: the Default Profile is seeded + active.
     let profiles = proxy.list_profiles().await.expect("ListProfiles");
-    assert_eq!(
-        profiles.len(),
-        1,
-        "expected the seeded Default Profile"
-    );
+    assert_eq!(profiles.len(), 1, "expected the seeded Default Profile");
     let def = &profiles[0];
     assert_eq!(def.id, "default");
     assert!(def.is_default, "Default Profile is flagged");

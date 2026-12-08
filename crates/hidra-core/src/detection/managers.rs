@@ -25,10 +25,7 @@
 /// identify it). A manager is *active* when at least one of its names is
 /// present in the process table. Matched on the whole `comm` value (the kernel
 /// truncates it to 15 bytes; none of these names is near that limit).
-pub const KNOWN_MANAGERS: &[(&str, &[&str])] = &[
-    ("Solaar", &["solaar"]),
-    ("Piper", &["piper"]),
-];
+pub const KNOWN_MANAGERS: &[(&str, &[&str])] = &[("Solaar", &["solaar"]), ("Piper", &["piper"])];
 
 /// A discovered competing manager.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,7 +66,11 @@ impl ProcessList for ProcList {
             .filter_map(|entry| entry.ok())
             .filter(|entry| {
                 // Only numeric directory names are PIDs.
-                entry.file_name().to_string_lossy().chars().all(|c| c.is_ascii_digit())
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .chars()
+                    .all(|c| c.is_ascii_digit())
             })
             .filter_map(|entry| {
                 // Read `<proc>/<pid>/comm` (the process's command name).
@@ -93,12 +94,9 @@ pub fn active_managers(processes: &mut dyn ProcessList) -> Vec<ActiveManager> {
         .iter()
         .filter_map(|(name, patterns)| {
             // The first running `comm` that identifies this manager.
-            let process = patterns.iter().find_map(|pattern| {
-                comms
-                    .iter()
-                    .find(|comm| comm.as_str() == *pattern)
-                    .cloned()
-            })?;
+            let process = patterns
+                .iter()
+                .find_map(|pattern| comms.iter().find(|comm| comm.as_str() == *pattern).cloned())?;
             Some(ActiveManager { name, process })
         })
         .collect()
@@ -154,7 +152,10 @@ mod tests {
     fn reports_solaar_when_running() {
         let mut list = MemoryProcessList::new(["bash", "solaar", "gnome-shell"]);
         let managers = active_managers(&mut list);
-        assert_eq!(names(&managers), std::collections::BTreeSet::from(["Solaar"]));
+        assert_eq!(
+            names(&managers),
+            std::collections::BTreeSet::from(["Solaar"])
+        );
         assert_eq!(managers[0].process, "solaar");
     }
 
@@ -162,7 +163,10 @@ mod tests {
     fn reports_piper_when_running() {
         let mut list = MemoryProcessList::new(["bash", "piper"]);
         let managers = active_managers(&mut list);
-        assert_eq!(names(&managers), std::collections::BTreeSet::from(["Piper"]));
+        assert_eq!(
+            names(&managers),
+            std::collections::BTreeSet::from(["Piper"])
+        );
         assert_eq!(managers[0].process, "piper");
     }
 

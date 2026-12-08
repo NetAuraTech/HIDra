@@ -200,7 +200,11 @@ pub fn detect_devices(candidates: &mut [Candidate]) -> Vec<DetectedDevice> {
             .iter()
             .find(|&&i| candidates[i].device.is_online())
             .copied()
-            .unwrap_or(*indices.first().expect("a serial group holds at least one candidate"));
+            .unwrap_or(
+                *indices
+                    .first()
+                    .expect("a serial group holds at least one candidate"),
+            );
         let candidate = &mut candidates[winner];
         let device = &mut candidate.device;
         let live = device.is_online();
@@ -427,7 +431,7 @@ mod tests {
                 Some(1),
             ),
             candidate(
-                FakeDevice::g502x(),               // on the PowerPlay pad: live
+                FakeDevice::g502x(), // on the PowerPlay pad: live
                 POWERPLAY,
                 0x4099,
                 Some(1),
@@ -529,12 +533,7 @@ mod tests {
         // Startup: only the G915 is present. Then the G502 X is hot-plugged onto
         // the PowerPlay → re-detection resolves it and the hook fires for the
         // G502 X (and only it).
-        let nodes = MemoryNodes::new(vec![candidate(
-            FakeDevice::g915(),
-            WIRED,
-            0xc33e,
-            None,
-        )]);
+        let nodes = MemoryNodes::new(vec![candidate(FakeDevice::g915(), WIRED, 0xc33e, None)]);
         let recorder = Arc::new(RecordingHook::new());
         let rec = recorder.clone();
         let mut detector = Detector::new(nodes).with_hook(move |changed| rec.record(changed));
@@ -581,8 +580,7 @@ mod tests {
         candidates[0].device = Box::new(FakeDevice::g502x()); // dongle now live
         let resolved = detect_devices(&mut candidates);
         assert_eq!(
-            resolved[0].receiver,
-            DONGLE,
+            resolved[0].receiver, DONGLE,
             "with one Receiver gone the Device is still reachable via the other"
         );
         assert!(resolved[0].live);
