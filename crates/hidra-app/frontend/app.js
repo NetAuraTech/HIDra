@@ -297,12 +297,18 @@ function renderDevices() {
 // The 5 known G502 X standard buttons (evdev codes) — the rows of the
 // standard-button table. The UI edits the table; capture-to-bind itself stays
 // with the `hidra capture` CLI (the daemon never runs a capture session).
+//
+// `defaultAction` is the button's natural action when the user has not
+// overridden it: an unmapped button passes through (the capture engine's
+// `Pass`), so the dropdown defaults to the button's own click rather than
+// "none" — "none" now means *disable* (the engine drops the event), an
+// explicit choice, not the resting state.
 const STANDARD_BUTTONS = [
-  { code: 272, label: "Left click" },
-  { code: 273, label: "Right click" },
-  { code: 274, label: "Middle click" },
-  { code: 275, label: "Back" },
-  { code: 276, label: "Forward" },
+  { code: 272, label: "Left click", defaultAction: { kind: "click", arg: "272" } },
+  { code: 273, label: "Right click", defaultAction: { kind: "click", arg: "273" } },
+  { code: 274, label: "Middle click", defaultAction: { kind: "click", arg: "274" } },
+  { code: 275, label: "Back", defaultAction: { kind: "click", arg: "275" } },
+  { code: 276, label: "Forward", defaultAction: { kind: "click", arg: "276" } },
 ];
 
 // The DPI presets (spec §6: the slider + these one-tap presets).
@@ -386,9 +392,12 @@ function renderHires(g, disabled) {
   box.onchange = () => editOrToast("set_hires_wheel", { on: box.checked });
 }
 
-// The action editor: a kind select (key / click / Macro / none) + an arg input.
-// The same widget backs both remap tables (standard + firmware).
-function actionEditor(mapping, onSave, onClear, disabled) {
+// The action editor: a kind select (key / click / Macro / disable) + an arg
+// input. The same widget backs both remap tables (standard + firmware).
+// `defaultAction` is what the dropdown shows when the button has no explicit
+// mapping (the standard table passes each button's natural click; the
+// firmware table passes null — a firmware slot with no binding does nothing).
+function actionEditor(mapping, onSave, onClear, disabled, defaultAction) {
   const wrap = document.createElement("td");
   wrap.className = "action-cell";
   const kind = document.createElement("select");
@@ -397,18 +406,21 @@ function actionEditor(mapping, onSave, onClear, disabled) {
     ["key", "key"],
     ["click", "click"],
     ["macro", "Macro"],
-    ["none", "none"],
+    ["none", "disable"],
   ]) {
     const opt = document.createElement("option");
     opt.value = value;
     opt.textContent = label;
     kind.appendChild(opt);
   }
-  kind.value = mapping ? mapping.kind : "none";
+  // No explicit mapping → the button's default action (or "none" when the
+  // caller passed no default, e.g. an unbound firmware slot).
+  const effective = mapping || defaultAction || { kind: "none", arg: "" };
+  kind.value = effective.kind;
   kind.disabled = disabled;
   const arg = document.createElement("input");
   arg.type = "text";
-  arg.placeholder = mapping ? mapping.arg : "";
+  arg.placeholder = effective.arg;
   arg.disabled = disabled || kind.value === "none";
   kind.onchange = () => {
     arg.disabled = disabled || kind.value === "none";
@@ -447,7 +459,8 @@ function renderStandardTable(g, disabled) {
         (kind, arg) =>
           editOrToast("set_standard_mapping", { button: btn.code, kind, arg }),
         () => editOrToast("clear_standard_mapping", { button: btn.code }),
-        disabled
+        disabled,
+        btn.defaultAction
       )
     );
     tbody.appendChild(tr);
