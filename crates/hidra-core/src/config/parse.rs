@@ -150,9 +150,7 @@ mod tests {
         );
         assert_eq!(
             parse_action("macro spam").unwrap(),
-            MappingAction::Macro {
-                id: "spam".into()
-            }
+            MappingAction::Macro { id: "spam".into() }
         );
         assert_eq!(parse_action("none").unwrap(), MappingAction::None);
         assert!(parse_action("key").is_err()); // a key needs its code
@@ -175,9 +173,7 @@ mod tests {
         for action in [
             MappingAction::Key { code: 30 },
             MappingAction::Click { button: 275 },
-            MappingAction::Macro {
-                id: "spam".into(),
-            },
+            MappingAction::Macro { id: "spam".into() },
             MappingAction::None,
         ] {
             let rendered = format_action(&action);

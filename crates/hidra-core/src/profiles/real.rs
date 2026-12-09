@@ -66,7 +66,11 @@ pub async fn push_profile(profile: &Profile) -> Vec<String> {
     }
     match transport::set_hires_wheel(profile.g502_x.hires_wheel).await {
         Ok((written, read_back)) if written == read_back => {
-            let mode = if written { "high (smooth)" } else { "low (normal)" };
+            let mode = if written {
+                "high (smooth)"
+            } else {
+                "low (normal)"
+            };
             summary.push(format!("G502 X: HiRes wheel {mode} pushed (read back)"));
         }
         Ok((written, read_back)) => {

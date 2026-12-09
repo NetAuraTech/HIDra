@@ -573,9 +573,9 @@ impl CoreApi {
     ) -> Result<(), CoreError> {
         let action = parse_mapping_action(kind, arg)?;
         self.edit_active_profile(move |p| {
-            p.g502_x.mappings.retain(|m| {
-                m.input != crate::config::MappingInput::Button(button)
-            });
+            p.g502_x
+                .mappings
+                .retain(|m| m.input != crate::config::MappingInput::Button(button));
             p.g502_x.mappings.push(crate::config::Mapping {
                 input: crate::config::MappingInput::Button(button),
                 action,
@@ -590,9 +590,9 @@ impl CoreApi {
     /// (not device-facing — persists only).
     pub async fn clear_standard_mapping(&self, button: u16) -> Result<(), CoreError> {
         self.edit_active_profile(move |p| {
-            p.g502_x.mappings.retain(|m| {
-                m.input != crate::config::MappingInput::Button(button)
-            });
+            p.g502_x
+                .mappings
+                .retain(|m| m.input != crate::config::MappingInput::Button(button));
             Ok(())
         })
         .await?;
@@ -616,9 +616,12 @@ impl CoreApi {
             id = format!("{base}-{n}");
             n += 1;
         }
-        profile
-            .macros
-            .insert(id.clone(), crate::config::Macro { actions: Vec::new() });
+        profile.macros.insert(
+            id.clone(),
+            crate::config::Macro {
+                actions: Vec::new(),
+            },
+        );
         manager
             .store()
             .save_profile(&profile)
@@ -952,9 +955,7 @@ impl CoreApi {
         &self,
         f: impl FnOnce(&mut crate::config::G502XConfig) -> Result<(), CoreError>,
     ) -> Result<(), CoreError> {
-        let id = self
-            .edit_active_profile(move |p| f(&mut p.g502_x))
-            .await?;
+        let id = self.edit_active_profile(move |p| f(&mut p.g502_x)).await?;
         self.push_profile_strict(&id).await
     }
 
@@ -1066,10 +1067,15 @@ fn g502_state_of(profile: &crate::config::Profile) -> G502State {
             arg,
         }
     };
-    let mut standard: Vec<ButtonMapping> = profile.g502_x.mappings.iter().map(mapping_row).collect();
+    let mut standard: Vec<ButtonMapping> =
+        profile.g502_x.mappings.iter().map(mapping_row).collect();
     standard.sort_by_key(|m| m.input);
-    let mut firmware: Vec<ButtonMapping> =
-        profile.g502_x.firmware_map.iter().map(mapping_row).collect();
+    let mut firmware: Vec<ButtonMapping> = profile
+        .g502_x
+        .firmware_map
+        .iter()
+        .map(mapping_row)
+        .collect();
     firmware.sort_by_key(|m| m.input);
     let mut slot_map: Vec<SlotEntry> = profile
         .g502_x
@@ -1244,7 +1250,13 @@ mod tests {
         assert_eq!(state.standard.len(), 1);
         assert_eq!(state.standard[0].kind, "key");
         assert_eq!(state.standard[0].arg, "30");
-        assert_eq!(state.slot_map, vec![SlotEntry { slot: 5, button: 275 }]);
+        assert_eq!(
+            state.slot_map,
+            vec![SlotEntry {
+                slot: 5,
+                button: 275
+            }]
+        );
         assert_eq!(state.macros.len(), 1);
         assert_eq!(state.macros[0].id, "spam");
         let _ = std::fs::remove_dir_all(&root);
@@ -1288,8 +1300,16 @@ mod tests {
         api.set_macro_steps(
             &id,
             vec![
-                MacroStep { kind: "press".into(), code: 30, delay_ms: 0 },
-                MacroStep { kind: "release".into(), code: 30, delay_ms: 80 },
+                MacroStep {
+                    kind: "press".into(),
+                    code: 30,
+                    delay_ms: 0,
+                },
+                MacroStep {
+                    kind: "release".into(),
+                    code: 30,
+                    delay_ms: 80,
+                },
             ],
         )
         .await
@@ -1300,8 +1320,15 @@ mod tests {
         assert_eq!(state.macros[0].steps[1].delay_ms, 80);
         // An unknown step kind / unknown Macro id is refused.
         assert!(matches!(
-            api.set_macro_steps(&id, vec![MacroStep { kind: "hold".into(), code: 1, delay_ms: 0 }])
-                .await,
+            api.set_macro_steps(
+                &id,
+                vec![MacroStep {
+                    kind: "hold".into(),
+                    code: 1,
+                    delay_ms: 0
+                }]
+            )
+            .await,
             Err(CoreError::Config(_))
         ));
         assert!(matches!(
@@ -1323,7 +1350,9 @@ mod tests {
         api.set_standard_mapping(275, "key", "30").await.unwrap();
         api.set_standard_mapping(276, "click", "272").await.unwrap();
         // Re-setting the same button replaces (not stacks).
-        api.set_standard_mapping(275, "macro", "spam").await.unwrap();
+        api.set_standard_mapping(275, "macro", "spam")
+            .await
+            .unwrap();
         let state = api.get_g502_state().await.unwrap();
         assert_eq!(state.standard.len(), 2);
         let back = state.standard.iter().find(|m| m.input == 275).unwrap();

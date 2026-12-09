@@ -65,10 +65,8 @@ use std::path::PathBuf;
 use futures::StreamExt as _;
 use hidpp::protocol::ProtocolVersion;
 use hidra_core::capture::CaptureSession;
-use hidra_core::config::{
-    Macro, MacroActionKind, Mapping, MappingInput, default_root,
-};
 use hidra_core::config::parse::{format_action, parse_action, parse_key};
+use hidra_core::config::{Macro, MacroActionKind, Mapping, MappingInput, default_root};
 use hidra_core::db::{self, CoreApi};
 use hidra_core::detection::{self, transport};
 use hidra_core::input::UinputChannel;

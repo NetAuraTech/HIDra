@@ -322,7 +322,8 @@ mod tests {
             vec![0x02]
         );
         assert_eq!(
-            g502.read(FEATURE_HIRES_WHEEL, REG_HIRES_WHEEL_MODE).unwrap(),
+            g502.read(FEATURE_HIRES_WHEEL, REG_HIRES_WHEEL_MODE)
+                .unwrap(),
             vec![0x82, 0x00]
         );
         h.cleanup();
@@ -427,10 +428,7 @@ mod tests {
         // The G502 X owes three pushes (DPI, report rate, HiRes wheel) — all
         // three fail while it is asleep, each recorded.
         assert_eq!(outcome.failures.len(), 3);
-        assert!(outcome
-            .failures
-            .iter()
-            .all(|f| f.kind == DeviceKind::G502X));
+        assert!(outcome.failures.iter().all(|f| f.kind == DeviceKind::G502X));
         // The G915's brightness (default 50) was pushed — the fake starts at
         // 50, so the push is the idempotent no-op success.
         let brightness = live.read(FEATURE_BRIGHTNESS, REG_BRIGHTNESS).unwrap();
