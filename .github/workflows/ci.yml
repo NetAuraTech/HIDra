@@ -24,18 +24,21 @@ jobs:
 
       - name: Install system dependencies
         # Core is pure Rust (async-hid / openlogi-hidpp / zbus / evdev — no C
-        # crates), so no `-sys`/pkg-config deps are required to build it.
-        # `dbus` provides `dbus-daemon` for the D-Bus integration test (which
-        # runs a private bus; it skips cleanly if absent).
+        # crates); `dbus` provides `dbus-daemon` for the D-Bus integration test
+        # (which runs a private bus; it skips cleanly if absent).
         #
-        # Tauri UI system deps (spec §7 / research r1-C §6) are NOT installed
-        # here: `hidra-ui` is a placeholder that builds without a webview. When
-        # the Tauri window lands, add:
-        #   libwebkit2gtk-4.1-dev build-essential file libxdo-dev libssl-dev
-        #   libayatana-appindicator3-dev librsvg2-dev pkg-config
+        # The Tauri window has landed (T8): `hidra-ui` links glib-sys /
+        # webkit2gtk, so the Tauri system deps below (research r1-C §6) are
+        # required — without them the runner fails with a missing glib-sys /
+        # GTK headers error. `--no-install-recommends` keeps this minimal.
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends dbus
+          sudo apt-get install -y --no-install-recommends \
+            dbus \
+            build-essential file pkg-config \
+            libwebkit2gtk-4.1-dev \
+            libxdo-dev libssl-dev \
+            libayatana-appindicator3-dev librsvg2-dev
 
       - name: Build
         run: cargo build --workspace
