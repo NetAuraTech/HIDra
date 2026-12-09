@@ -41,6 +41,8 @@ use hidpp::feature::adc_measurement::{AdcMeasurement, AdcMeasurementFeature};
 use hidpp::feature::adjustable_dpi::AdjustableDpiFeature;
 use hidpp::feature::battery_voltage::BatteryVoltageFeature;
 use hidpp::feature::device_information::DeviceInformationFeature;
+use hidpp::feature::hires_wheel::HiResWheelFeature;
+use hidpp::feature::report_rate::ReportRateFeature;
 use hidpp::feature::unified_battery::UnifiedBatteryFeature;
 use hidpp::protocol::ProtocolVersion;
 use hidra_hidpp::AsyncHidChannel;
@@ -446,6 +448,48 @@ pub async fn set_dpi(n: u16) -> anyhow::Result<(u16, u16)> {
     dpi.set_sensor_dpi(0, written).await?;
     let read_back = dpi.get_sensor_dpi(0).await?;
     Ok((written, read_back))
+}
+
+/// Write the G502 X's report rate (polling, `0x8060`) on its live Channel, then
+/// read it back. Returns (written ms, read-back ms).
+///
+/// The openlogi `ReportRateFeature` accepts 1..=8 ms and rejects anything else
+/// before it is sent; the read-back confirms the device absorbed the write.
+pub async fn set_report_rate(ms: u8) -> anyhow::Result<(u8, u8)> {
+    let target = find_live_g502x().await?;
+    let Some(rate) = target.feature::<ReportRateFeature>().await else {
+        let feature_id = 0x8060u16;
+        anyhow::bail!("the live G502 X does not expose REPORT RATE {feature_id:#06x}");
+    };
+    rate.set_report_rate(ms).await?;
+    let read_back = rate.get_report_rate().await?;
+    Ok((ms, read_back))
+}
+
+/// Write the G502 X's HiRes wheel resolution (`0x2121`) on its live Channel,
+/// then read it back. Returns (written, read-back): `true` = high-resolution
+/// ("smooth"), `false` = low-resolution ("normal").
+///
+/// `set_wheel_mode` replaces the whole three-byte mode, so the current mode is
+/// read first and only the resolution bit is edited — every firmware-owned
+/// field (the reverse-engineered extension bytes) is written back unchanged
+/// (openlogi `WheelMode`).
+pub async fn set_hires_wheel(high: bool) -> anyhow::Result<(bool, bool)> {
+    use hidpp::feature::hires_wheel::WheelResolution;
+    let target = find_live_g502x().await?;
+    let Some(wheel) = target.feature::<HiResWheelFeature>().await else {
+        let feature_id = 0x2121u16;
+        anyhow::bail!("the live G502 X does not expose HIRES WHEEL {feature_id:#06x}");
+    };
+    let mut mode = wheel.get_wheel_mode().await?;
+    mode.resolution = if high {
+        WheelResolution::High
+    } else {
+        WheelResolution::Low
+    };
+    wheel.set_wheel_mode(mode).await?;
+    let read_back = wheel.get_wheel_mode().await?;
+    Ok((high, read_back.resolution == WheelResolution::High))
 }
 
 /// Find the **live** node of a Logitech product (`product_id`: the WPID for a

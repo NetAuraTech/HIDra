@@ -8,9 +8,9 @@
 //! engine's logic is proven by the fake-based unit tests, and this adapter is
 //! verified on the host.
 //!
-//! v1 reference surface (ticket #15): the mouse DPI push — the path T3 already
-//! proved on hardware via `hidra set-dpi`. The per-feature surface of T5–T10
-//! extends [`push_profile`] as their transport writes land.
+//! v1 surface (tickets #15 + #20): the G502 X's DPI, polling rate, and HiRes
+//! wheel pushes. The remaining per-feature surface (EQ, sidetone, …) extends
+//! [`push_profile`] as their transport writes land.
 //!
 //! Ticket #17 adds the **device-side remap re-arm**: the G915's G-key divert
 //! and the G502 X's Button-Spy mapping / host mode all reset on every
@@ -31,8 +31,9 @@ use crate::remap::{real, spy};
 /// Activation is best-effort and the next state change retries it (ADR-0004).
 pub async fn push_profile(profile: &Profile) -> Vec<String> {
     let mut summary = Vec::new();
-    // G502 X: the DPI push (the reference case). The transport finds the live
-    // child node and writes + reads back the DPI.
+    // G502 X: the v1 surface — DPI (the reference case, ticket #15), polling
+    // rate and HiRes wheel (ticket #20). Each write runs over the transport,
+    // which finds the live child node and reads the value back.
     match transport::set_dpi(profile.g502_x.dpi).await {
         Ok((written, read_back)) if written == read_back => {
             summary.push(format!(
@@ -49,6 +50,31 @@ pub async fn push_profile(profile: &Profile) -> Vec<String> {
             // Not present / not live / no feature: best-effort, not fatal.
             summary.push(format!("G502 X: DPI push skipped ({e})"));
         }
+    }
+    match transport::set_report_rate(profile.g502_x.report_rate).await {
+        Ok((written, read_back)) if written == read_back => {
+            summary.push(format!(
+                "G502 X: report rate {written} ms pushed (read back {read_back} ms)"
+            ));
+        }
+        Ok((written, read_back)) => {
+            summary.push(format!(
+                "G502 X: report rate {written} ms written but read back {read_back} ms (mismatch)"
+            ));
+        }
+        Err(e) => summary.push(format!("G502 X: report rate push skipped ({e})")),
+    }
+    match transport::set_hires_wheel(profile.g502_x.hires_wheel).await {
+        Ok((written, read_back)) if written == read_back => {
+            let mode = if written { "high (smooth)" } else { "low (normal)" };
+            summary.push(format!("G502 X: HiRes wheel {mode} pushed (read back)"));
+        }
+        Ok((written, read_back)) => {
+            summary.push(format!(
+                "G502 X: HiRes wheel {written} written but read back {read_back} (mismatch)"
+            ));
+        }
+        Err(e) => summary.push(format!("G502 X: HiRes wheel push skipped ({e})")),
     }
     // The device-side remaps (ticket #17): re-arm the G915's G-key divert and
     // — only when the Profile has an explicit firmware binding — the G502 X's
