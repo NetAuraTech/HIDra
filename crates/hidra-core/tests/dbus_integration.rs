@@ -308,6 +308,154 @@ async fn focus_change_activates_the_bound_profile_observable_over_dbus() {
     let _ = std::fs::remove_dir_all(&cfg_root);
 }
 
+/// The full method surface the `hidra_ui::Hidra1` proxy declares (the
+/// contract): zbus maps each snake_case proxy method to the CamelCase wire
+/// name, so this is the exact list every served interface must expose.
+/// Pinned here so the surface can never drift between the proxy and the
+/// server without this test failing.
+const EXPECTED_PROXY_METHODS: &[&str] = &[
+    "ListProfiles",
+    "GetActiveProfile",
+    "GetPerAppState",
+    "GetFocusedApp",
+    "ListDevices",
+    "GetConflicts",
+    "GetBindings",
+    "CreateProfile",
+    "RenameProfile",
+    "DuplicateProfile",
+    "DeleteProfile",
+    "SetActiveProfile",
+    "SetProfileBindings",
+    "Quit",
+];
+
+/// The regression gate for the D-Bus surface (found on the host: the UI
+/// showed "Core unreachable: UnknownMethod 'ListDevices'"): zbus's
+/// `#[interface]` macro only exposes **public** methods, so a private
+/// `async fn` inside `impl CoreApi` silently vanishes from the served
+/// introspection XML while the proxy still calls it. Introspect the served
+/// object over a real bus and assert **every** method the `Hidra1` proxy
+/// expects is present — the wire-level proof that the surface cannot drift.
+#[tokio::test]
+async fn the_served_surface_exposes_every_method_the_ui_proxy_expects() {
+    let Some(bus) = PrivateBus::start() else {
+        eprintln!("SKIP: dbus-daemon not available");
+        return;
+    };
+
+    // Server: the real Core API on the private bus (same path as the other
+    // tests here — `serve` claims the name before returning).
+    let server_addr = bus.address.clone();
+    let cfg_root = tmp_dir("surface-cfg");
+    let cfg_for_server = cfg_root.clone();
+    let server = tokio::spawn(async move {
+        let api = hidra_core::db::CoreApi::new(&cfg_for_server);
+        let conn = hidra_core::db::serve(api, Some(&server_addr))
+            .await
+            .expect("serve claims the bus name");
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        drop(conn);
+    });
+
+    // Client: introspect the served object directly (the well-known name is
+    // the destination; the path is the one the interface is served at).
+    let client = zbus::connection::Builder::address(bus.address.as_str())
+        .build()
+        .await
+        .expect("client connection");
+    // Wait for the server task to claim the bus name (the `Type=dbus`
+    // contract — `serve` returns only once the name is owned; the introspect
+    // below must not race that).
+    let fdo = DBusProxy::new(&client).await.expect("fdo proxy");
+    let make_name = || zbus::names::BusName::try_from(BUS_NAME).unwrap();
+    for _ in 0..100 {
+        if fdo.name_has_owner(make_name()).await.unwrap_or(false) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        fdo.name_has_owner(make_name()).await.unwrap(),
+        "Core did not claim {BUS_NAME}"
+    );
+
+    let proxy = zbus::fdo::IntrospectableProxy::builder(&client)
+        .destination(BUS_NAME)
+        .path(hidra_core::db::OBJECT_PATH)
+        .build()
+        .await
+        .expect("introspect proxy");
+    let xml = proxy
+        .introspect()
+        .await
+        .expect("Introspect on the served object");
+
+    for expected in EXPECTED_PROXY_METHODS {
+        // zbus introspects methods with an XML `<method name="...">` node;
+        // substring match on the exact attribute form is robust against
+        // ordering/attribute formatting differences in the generated XML.
+        let needle = format!(r#"name="{expected}""#);
+        assert!(
+            xml.contains(&needle),
+            "the served interface is missing method {expected} — every method \
+             of the #[interface] impl must be `pub` (zbus only exposes public \
+             methods); introspection XML:\n{xml}"
+        );
+    }
+
+    // And the signals ride along (the UI subscribes to both).
+    for signal in ["ActiveProfileChanged", "DevicesChanged"] {
+        assert!(
+            xml.contains(&format!(r#"name="{signal}""#)),
+            "the served interface is missing signal {signal}"
+        );
+    }
+
+    // Cross-check through the generated proxy itself: the wire names the
+    // proxy actually calls resolve on the server (the UnknownMethod path the
+    // host saw is gone for the whole surface, not just the read side).
+    let core_proxy = hidra_ui::Hidra1Proxy::new(&client)
+        .await
+        .expect("Hidra1 proxy");
+    // Read side: plain calls succeed (each returns its zero value on a fresh
+    // store — a success here proves the method is wired, not just named).
+    assert!(
+        !core_proxy
+            .list_profiles()
+            .await
+            .expect("ListProfiles")
+            .is_empty()
+    );
+    core_proxy
+        .get_active_profile()
+        .await
+        .expect("GetActiveProfile");
+    core_proxy
+        .get_per_app_state()
+        .await
+        .expect("GetPerAppState");
+    core_proxy.get_focused_app().await.expect("GetFocusedApp");
+    core_proxy.list_devices().await.expect("ListDevices");
+    core_proxy.get_conflicts().await.expect("GetConflicts");
+    core_proxy.get_bindings().await.expect("GetBindings");
+    // Edit side: exercise one lifecycle call (CreateProfile) so the edit
+    // methods are proven over the wire too; the rest are asserted by name
+    // in the introspection above.
+    core_proxy
+        .create_profile("Surface")
+        .await
+        .expect("CreateProfile");
+    // Last: Quit — the one method whose effect is observable (the exit is
+    // the daemon's contract; here only the successful call is checked).
+    core_proxy.quit().await.expect("Quit");
+
+    drop(core_proxy);
+    drop(client);
+    server.abort();
+    let _ = std::fs::remove_dir_all(&cfg_root);
+}
+
 /// Read the G502 X's DPI back through the runtime's Device (the re-read of a
 /// pushed value — the observable the acceptance criterion names).
 fn assert_device_dpi(
