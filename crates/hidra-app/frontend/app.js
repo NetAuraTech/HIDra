@@ -13,16 +13,19 @@ let pendingBindings = null; // bindings not yet pushed (profile id + app ids)
 
 // ---------------------------------------------------------------- commands
 
-async function call(cmd, args = {}) {
-  const { invoke } = await import("@tauri-apps/api/core");
-  return invoke(cmd, args);
+// No bundler (spec §6 / r1-C §7): call Tauri's IPC directly through the
+// webview-injected internals — exactly what `@tauri-apps/api`'s `invoke`
+// does, without the npm package. `window.__TAURI_INTERNALS__` is injected
+// by the Tauri runtime before any page script runs.
+function invoke(cmd, args = {}) {
+  return window.__TAURI_INTERNALS__.invoke(cmd, args);
 }
 
 // ---------------------------------------------------------------- snapshot
 
 async function refresh() {
   try {
-    state = await call("snapshot");
+    state = await invoke("snapshot");
     $("core-status").textContent = "Core live";
     $("core-status").classList.remove("err");
     render();
@@ -87,7 +90,7 @@ function renderProfiles() {
       ev.stopPropagation();
       const next = prompt("Profile name:", p.name);
       if (next && next !== p.name) {
-        await call("rename_profile", { id: p.id, name: next });
+        await invoke("rename_profile", { id: p.id, name: next });
         await refresh();
       }
     };
@@ -96,7 +99,7 @@ function renderProfiles() {
     dup.textContent = "Duplicate";
     dup.onclick = async (ev) => {
       ev.stopPropagation();
-      await call("duplicate_profile", { id: p.id });
+      await invoke("duplicate_profile", { id: p.id });
       await refresh();
     };
     li.appendChild(dup);
@@ -109,7 +112,7 @@ function renderProfiles() {
         ev.stopPropagation();
         if (confirm(`Delete Profile "${p.name}"?`)) {
           try {
-            await call("delete_profile", { id: p.id });
+            await invoke("delete_profile", { id: p.id });
           } catch (e) {
             banner(String(e));
           }
@@ -120,7 +123,7 @@ function renderProfiles() {
     }
     li.onclick = async () => {
       if (!p.is_active) {
-        await call("set_active_profile", { id: p.id });
+        await invoke("set_active_profile", { id: p.id });
         await refresh();
       }
     };
@@ -183,7 +186,7 @@ function scheduleBindings(profileId, appIds) {
     const { profileId, appIds } = pendingBindings;
     pendingBindings = null;
     try {
-      await call("set_profile_bindings", { profileId, appIds });
+      await invoke("set_profile_bindings", { profileId, appIds });
       await refresh();
     } catch (e) {
       banner(String(e));
@@ -212,7 +215,7 @@ function addBindingFromInput() {
 
 async function refreshSuggestions() {
   try {
-    const apps = await call("window_list");
+    const apps = await invoke("window_list");
     const dl = $("app-suggestions");
     dl.replaceChildren();
     for (const a of apps) {
@@ -263,7 +266,7 @@ $("btn-create").onclick = async () => {
   const name = prompt("New Profile name:");
   if (name) {
     try {
-      await call("create_profile", { name });
+      await invoke("create_profile", { name });
     } catch (e) {
       banner(String(e));
     }
