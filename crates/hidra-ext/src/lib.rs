@@ -54,6 +54,14 @@ pub const FOCUS_INTERFACE: &str = "net.netauratech.hidra.Focus";
 /// Returns the WM_CLASS string, or an empty string when no window is focused.
 pub const FOCUS_GET_METHOD: &str = "GetFocusedWmClass";
 
+/// The method that returns the WM_CLASS of every normal window currently
+/// open (the Binding editor's autocomplete source — spec §6: "autocomplete
+/// from currently-open apps via the extension").
+///
+/// Returns the array of WM_CLASS strings (deduplicated, may be empty when no
+/// normal window is open or the Shell exposes none).
+pub const FOCUS_WINDOW_LIST_METHOD: &str = "GetWindowList";
+
 /// The signal emitted whenever the focused WM_CLASS changes (payload: the new
 /// WM_CLASS; empty string = nothing focused).
 pub const FOCUS_CHANGED_SIGNAL: &str = "FocusedWmClassChanged";
@@ -137,6 +145,9 @@ const DBUS_INTERFACE = `
     <method name="{FOCUS_GET_METHOD}">
       <arg type="s" direction="out" name="wmClass"/>
     </method>
+    <method name="{FOCUS_WINDOW_LIST_METHOD}">
+      <arg type="as" direction="out" name="wmClasses"/>
+    </method>
     <signal name="{FOCUS_CHANGED_SIGNAL}">
       <arg type="s" name="wmClass"/>
     </signal>
@@ -185,6 +196,29 @@ export default class HidraFocusExtension extends Extension {{
         return win.get_wm_class() || '';
     }}
 
+    // D-Bus method {FOCUS_WINDOW_LIST_METHOD} — the WM_CLASS of every normal
+    // window currently open (deduplicated; the Binding editor's autocomplete
+    // source, spec §6). The Shell's window list is read defensively: a null
+    // result (an unsupported Mutter version) reads as an empty list.
+    {FOCUS_WINDOW_LIST_METHOD}() {{
+        try {{
+            const wins = global.display.get_window_list().filter(
+                (w) => w && w.get_window_type() === Meta.WindowType.NORMAL);
+            const seen = new Set();
+            const out = [];
+            for (const w of wins) {{
+                const id = w.get_wm_class();
+                if (id && !seen.has(id)) {{
+                    seen.add(id);
+                    out.push(id);
+                }}
+            }}
+            return out;
+        }} catch (e) {{
+            return [];
+        }}
+    }}
+
     _emitFocusedWmClassChanged() {{
         if (this._dbus) {{
             this._dbus.emit_signal(
@@ -208,6 +242,7 @@ mod tests {
         assert_eq!(FOCUS_BUS_NAME, "net.netauratech.hidra.Focus");
         assert_eq!(FOCUS_OBJECT_PATH, "/net/netauratech/hidra/Focus");
         assert_eq!(FOCUS_GET_METHOD, "GetFocusedWmClass");
+        assert_eq!(FOCUS_WINDOW_LIST_METHOD, "GetWindowList");
         assert_eq!(FOCUS_CHANGED_SIGNAL, "FocusedWmClassChanged");
         assert_eq!(EXTENSION_UUID, "hidra-focus@netauratech.net");
     }
@@ -237,7 +272,9 @@ mod tests {
         assert!(js.contains(&format!("const DBUS_PATH = '{FOCUS_OBJECT_PATH}';")));
         assert!(js.contains(&format!("<interface name=\"{FOCUS_INTERFACE}\">")));
         assert!(js.contains(&format!("<method name=\"{FOCUS_GET_METHOD}\">")));
+        assert!(js.contains(&format!("<method name=\"{FOCUS_WINDOW_LIST_METHOD}\">")));
         assert!(js.contains(&format!("<signal name=\"{FOCUS_CHANGED_SIGNAL}\">")));
+        assert!(js.contains("get_window_list()"), "the window-list method reads the Shell's window list");
         assert!(js.contains("notify::focus-window"));
         assert!(js.contains("get_wm_class()"));
         assert!(js.contains("Gio.DBusExportedObject.wrapJSObject"));
