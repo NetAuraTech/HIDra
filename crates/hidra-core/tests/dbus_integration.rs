@@ -323,6 +323,8 @@ const EXPECTED_PROXY_METHODS: &[&str] = &[
     "GetBindings",
     "GetG502State",
     "GetOnboardState",
+    "GetG915State",
+    "GetProxState",
     "CreateProfile",
     "RenameProfile",
     "DuplicateProfile",
@@ -339,6 +341,14 @@ const EXPECTED_PROXY_METHODS: &[&str] = &[
     "AddMacro",
     "DeleteMacro",
     "SetMacroSteps",
+    "SetG915Brightness",
+    "SetG915PollingRate",
+    "SetG915GkeyMapping",
+    "ClearG915GkeyMapping",
+    "SetG915KeyMapping",
+    "ClearG915KeyMapping",
+    "SetProxEq",
+    "SetProxSidetone",
     "Quit",
 ];
 
@@ -456,6 +466,8 @@ async fn the_served_surface_exposes_every_method_the_ui_proxy_expects() {
         .get_onboard_state()
         .await
         .expect("GetOnboardState");
+    core_proxy.get_g915_state().await.expect("GetG915State");
+    core_proxy.get_prox_state().await.expect("GetProxState");
     // Edit side: exercise one lifecycle call (CreateProfile) and one G502 X
     // edit (SetDpi) so both edit families are proven over the wire too; the
     // rest are asserted by name in the introspection above.
@@ -471,6 +483,206 @@ async fn the_served_surface_exposes_every_method_the_ui_proxy_expects() {
     core_proxy.quit().await.expect("Quit");
 
     drop(core_proxy);
+    drop(client);
+    server.abort();
+    let _ = std::fs::remove_dir_all(&cfg_root);
+}
+
+/// End-to-end G915 + PRO X tabs (ticket #21, issue #21 acceptance): every
+/// device-facing edit the tabs perform over the wire **lands on the Device**
+/// (re-read of the fakes' cells), the G-key binding rides the standing re-arm
+/// (the divert write lands on the fake — the re-enumeration guarantee, T6),
+/// the read-only panels report the fixture's state, and an **offline Device**
+/// turns a device-facing edit into an error (the UI's toast path — the edit
+/// persists, the push fails). The Core serves its real D-Bus API on a private
+/// bus wired over `FakeDevice`s through the shared `ActivationRuntime` — the
+/// same seam the daemon's edit-side methods push through (ADR-0004).
+#[tokio::test]
+async fn g915_and_prox_tab_edits_reach_the_device_over_dbus() {
+    let Some(bus) = PrivateBus::start() else {
+        eprintln!("SKIP: dbus-daemon not available");
+        return;
+    };
+
+    // The Config store + the runtime over a G915 and a PRO X fake (the push
+    // surface; the fixtures hold brightness 50 / rate 1 ms / EQ flat /
+    // sidetone 0, and the G915's on-board mode cell).
+    let cfg_root = tmp_dir("g915prox-cfg");
+    let runtime = Arc::new(std::sync::Mutex::new(
+        hidra_core::profiles::ActivationRuntime::new(
+            &cfg_root,
+            vec![
+                Box::new(hidra_core::device::FakeDevice::g915()),
+                Box::new(hidra_core::device::FakeDevice::pro_x()),
+            ],
+        ),
+    ));
+
+    // Server: the Core API wired through the runtime, served on the private
+    // bus (`serve` claims the name before returning).
+    let server_addr = bus.address.clone();
+    let cfg_for_server = cfg_root.clone();
+    let runtime_for_server = Arc::clone(&runtime);
+    let server = tokio::spawn(async move {
+        let api = hidra_core::db::CoreApi::new(&cfg_for_server).with_runtime(runtime_for_server);
+        let conn = hidra_core::db::serve(api, Some(&server_addr))
+            .await
+            .expect("serve claims the bus name");
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        drop(conn);
+    });
+
+    // Client: the REAL UI proxy against the Core.
+    let client = zbus::connection::Builder::address(bus.address.as_str())
+        .build()
+        .await
+        .expect("client connection");
+    let fdo = DBusProxy::new(&client).await.expect("fdo proxy");
+    let make_name = || zbus::names::BusName::try_from(BUS_NAME).unwrap();
+    for _ in 0..100 {
+        if fdo.name_has_owner(make_name()).await.unwrap_or(false) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        fdo.name_has_owner(make_name()).await.unwrap(),
+        "Core did not claim {BUS_NAME}"
+    );
+    let proxy = hidra_ui::Hidra1Proxy::new(&client)
+        .await
+        .expect("Hidra1 proxy");
+
+    // ---- G915 tab: the read side over the wire (Default Profile seeded:
+    // brightness 50 / rate 1 ms / empty tables; the host info degrades to
+    // (0, 0) with no runtime Device of that kind read — the fixture's cell
+    // map has no host-info cell, so the read is "(0, 0)").
+    let g915 = proxy.get_g915_state().await.expect("GetG915State");
+    assert_eq!(
+        g915.brightness, 50,
+        "the stored brightness reads over the wire"
+    );
+    assert_eq!(g915.report_rate_ms, 1);
+    assert!(g915.gkeys.is_empty());
+    assert!(g915.keys.is_empty());
+    assert_eq!(g915.host_count, 0, "the host info degrades without a read");
+    assert_eq!(g915.current_host, 0);
+
+    // ---- G915 device-facing edits: brightness + polling rate land on the
+    // fake's cells (the re-read), and the read side echoes them back.
+    proxy
+        .set_g915_brightness(80)
+        .await
+        .expect("SetG915Brightness");
+    let brightness = fake_cell(&runtime, hidra_core::device::DeviceKind::G915, 0x8040, 0x01);
+    assert_eq!(brightness, vec![80], "the brightness write landed");
+
+    proxy
+        .set_g915_polling_rate(2)
+        .await
+        .expect("SetG915PollingRate");
+    let rate = fake_cell(&runtime, hidra_core::device::DeviceKind::G915, 0x8060, 0x00);
+    assert_eq!(rate, vec![0x02], "the polling-rate write landed");
+
+    let g915 = proxy.get_g915_state().await.expect("GetG915State");
+    assert_eq!(g915.brightness, 80);
+    assert_eq!(g915.report_rate_ms, 2);
+
+    // ---- G915 G-key binding: persists + rides the standing re-arm (the
+    // divert write lands on the fake — the re-enumeration guarantee, T6).
+    proxy
+        .set_g915_gkey_mapping(1, "key", "A")
+        .await
+        .expect("SetG915GkeyMapping");
+    let divert = fake_cell(&runtime, hidra_core::device::DeviceKind::G915, 0x8010, 0x20);
+    assert_eq!(
+        divert,
+        vec![0x01],
+        "the G-key binding re-armed the divert (0x8010 fn 0x20 = 1) — \
+         the remap survives re-enumeration (T6 guarantee)"
+    );
+    let g915 = proxy.get_g915_state().await.expect("GetG915State");
+    assert_eq!(g915.gkeys.len(), 1);
+    assert_eq!(g915.gkeys[0].input, 1, "G1 = stable index 1");
+    assert_eq!(g915.gkeys[0].kind, "key");
+    assert_eq!(g915.gkeys[0].arg, "30", "the key name parsed to its code");
+    // Clearing the binding removes it (the next re-arm pushes nothing).
+    proxy
+        .clear_g915_gkey_mapping(1)
+        .await
+        .expect("ClearG915GkeyMapping");
+    let g915 = proxy.get_g915_state().await.expect("GetG915State");
+    assert!(g915.gkeys.is_empty());
+
+    // ---- G915 standard-key mapping: host-side, persists only (no push).
+    proxy
+        .set_g915_key_mapping(30, "key", "48")
+        .await
+        .expect("SetG915KeyMapping");
+    let g915 = proxy.get_g915_state().await.expect("GetG915State");
+    assert_eq!(g915.keys.len(), 1);
+    assert_eq!(g915.keys[0].input, 30);
+    assert_eq!(g915.keys[0].kind, "key");
+    assert_eq!(g915.keys[0].arg, "48");
+    proxy
+        .clear_g915_key_mapping(30)
+        .await
+        .expect("ClearG915KeyMapping");
+    assert!(
+        proxy
+            .get_g915_state()
+            .await
+            .expect("GetG915State")
+            .keys
+            .is_empty()
+    );
+
+    // ---- PRO X tab: the read side (Default Profile seeded: flat EQ,
+    // sidetone 0).
+    let prox = proxy.get_prox_state().await.expect("GetProxState");
+    assert_eq!(prox.eq, vec![0; 10], "the flat EQ reads over the wire");
+    assert_eq!(prox.sidetone, 0);
+
+    // ---- PRO X device-facing edits: the EQ gains + the sidetone land on
+    // the fake's cells (the re-read), and the read side echoes them back.
+    let gains: Vec<i8> = vec![3, -2, 0, 1, -1, 0, 2, -3, 0, 1];
+    proxy.set_prox_eq(gains.clone()).await.expect("SetProxEq");
+    let eq = fake_cell(&runtime, hidra_core::device::DeviceKind::ProX, 0x8310, 0x00);
+    assert_eq!(
+        eq,
+        gains
+            .iter()
+            .map(|g| g.to_le_bytes()[0])
+            .collect::<Vec<u8>>(),
+        "the EQ gains write landed (signed i8, bit-identical on the wire)"
+    );
+
+    proxy.set_prox_sidetone(40).await.expect("SetProxSidetone");
+    let sidetone = fake_cell(&runtime, hidra_core::device::DeviceKind::ProX, 0x8300, 0x00);
+    assert_eq!(sidetone, vec![40], "the sidetone write landed");
+
+    let prox = proxy.get_prox_state().await.expect("GetProxState");
+    assert_eq!(prox.eq, gains);
+    assert_eq!(prox.sidetone, 40);
+
+    // ---- Offline: a device-facing edit's push fails — the error comes back
+    // (the UI's toast path) while the edit itself persisted.
+    offline(&runtime, hidra_core::device::DeviceKind::ProX);
+    let err = proxy
+        .set_prox_sidetone(60)
+        .await
+        .expect_err("the push failed (offline)");
+    assert!(
+        err.to_string().contains("push did not reach the device"),
+        "the offline failure surfaces as a Device error: {err}"
+    );
+    let prox = proxy.get_prox_state().await.expect("GetProxState");
+    assert_eq!(
+        prox.sidetone, 60,
+        "the edit persisted despite the failed push"
+    );
+
+    drop(proxy);
     drop(client);
     server.abort();
     let _ = std::fs::remove_dir_all(&cfg_root);
@@ -583,11 +795,21 @@ async fn g502x_tab_edits_reach_the_device_over_dbus() {
     assert_device_dpi(&runtime, 3200);
 
     proxy.set_polling_rate(2).await.expect("SetPollingRate");
-    let rate = fake_cell(&runtime, 0x8060, 0x00);
+    let rate = fake_cell(
+        &runtime,
+        hidra_core::device::DeviceKind::G502X,
+        0x8060,
+        0x00,
+    );
     assert_eq!(rate, vec![0x02], "the polling-rate write landed");
 
     proxy.set_hires_wheel(true).await.expect("SetHiresWheel");
-    let mode = fake_cell(&runtime, 0x2121, 0x01);
+    let mode = fake_cell(
+        &runtime,
+        hidra_core::device::DeviceKind::G502X,
+        0x2121,
+        0x01,
+    );
     assert_eq!(
         mode,
         vec![0x82, 0x00],
@@ -653,7 +875,7 @@ async fn g502x_tab_edits_reach_the_device_over_dbus() {
 
     // Offline: a device-facing edit's push fails — the error comes back
     // (the UI's toast path) while the edit itself persisted.
-    offline(&runtime);
+    offline(&runtime, hidra_core::device::DeviceKind::G502X);
     let err = proxy
         .set_dpi(1600)
         .await
@@ -671,31 +893,37 @@ async fn g502x_tab_edits_reach_the_device_over_dbus() {
     let _ = std::fs::remove_dir_all(&cfg_root);
 }
 
-/// Read one cell of the runtime's G502 X fake (the re-read of a pushed
-/// write — same observable shape as [`assert_device_dpi`], for the other
-/// feature cells).
+/// Read one cell of the runtime's fake of one Device kind (the re-read of a
+/// pushed write — same observable shape as [`assert_device_dpi`], for the
+/// other feature cells and the other Device kinds).
 fn fake_cell(
     runtime: &Arc<std::sync::Mutex<hidra_core::profiles::ActivationRuntime>>,
+    kind: hidra_core::device::DeviceKind,
     feature: u16,
     register: u8,
 ) -> Vec<u8> {
     let mut rt = runtime.lock().unwrap();
-    let g502 = rt
+    let device = rt
         .devices_mut()
         .iter_mut()
-        .find(|d| d.kind() == hidra_core::device::DeviceKind::G502X)
-        .expect("the G502 X fake is present");
-    g502.read(feature, register)
+        .find(|d| d.kind() == kind)
+        .unwrap_or_else(|| panic!("the {kind:?} fake is present"));
+    device
+        .read(feature, register)
         .unwrap_or_else(|e| panic!("the cell ({feature:#06x}, {register:#04x}) reads: {e}"))
 }
 
-/// Take the runtime's G502 X fake offline (the hot-unplug / asleep path).
-fn offline(runtime: &Arc<std::sync::Mutex<hidra_core::profiles::ActivationRuntime>>) {
+/// Take the runtime's fake of one Device kind offline (the hot-unplug /
+/// asleep path).
+fn offline(
+    runtime: &Arc<std::sync::Mutex<hidra_core::profiles::ActivationRuntime>>,
+    kind: hidra_core::device::DeviceKind,
+) {
     let mut rt = runtime.lock().unwrap();
-    let g502 = rt
+    let device = rt
         .devices_mut()
         .iter_mut()
-        .find(|d| d.kind() == hidra_core::device::DeviceKind::G502X)
-        .expect("the G502 X fake is present");
-    hidra_core::device::Device::set_online(g502.as_mut(), false);
+        .find(|d| d.kind() == kind)
+        .unwrap_or_else(|| panic!("the {kind:?} fake is present"));
+    hidra_core::device::Device::set_online(device.as_mut(), false);
 }

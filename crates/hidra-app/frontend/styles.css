@@ -333,3 +333,52 @@ section[hidden] {
   border-radius: 999px;
   padding: 0 0.5rem;
 }
+
+/* ---------------------------------------------------------------- G915 / PRO X tabs */
+
+/* The EQ presets: one-tap chips under the band sliders (same chip rule as
+   the DPI presets). */
+#prox-eq-presets .tag {
+  cursor: pointer;
+}
+#prox-eq-presets .preset-active {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+
+/* The 10 EQ band sliders: one row per band (label + slider + dB value). */
+.eq-bands {
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+  margin: 0.25rem 0 0.35rem;
+}
+.eq-band {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+.eq-band label {
+  width: 4rem;
+  flex: none;
+  font-size: 0.8rem;
+  color: var(--fg-dim);
+}
+.eq-band input[type="range"] {
+  flex: 1;
+}
+.eq-band .eq-value {
+  width: 3.5rem;
+  flex: none;
+  text-align: right;
+  font-size: 0.8rem;
+  color: var(--fg-dim);
+}
+
+/* The device sliders (G915 brightness, PRO X sidetone): full width like the
+   DPI slider. */
+#g915-brightness-slider,
+#prox-sidetone-slider {
+  width: 100%;
+  margin: 0.25rem 0 0.35rem;
+}

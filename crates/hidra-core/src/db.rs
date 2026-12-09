@@ -213,6 +213,39 @@ pub struct OnboardState {
     pub profiles: Vec<OnboardProfile>,
 }
 
+/// The G915 tab's read state (ticket #21): the active Profile's stored G915
+/// configuration + the read-only device facts (host info, on-board panel).
+/// Mirrors `hidra_ui::G915State`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, zbus::Type)]
+pub struct G915State {
+    /// The stored LED brightness, 0..=100 (feature `0x8040`).
+    pub brightness: u8,
+    /// The stored report rate in ms (feature `0x8060`, 1..=8).
+    pub report_rate_ms: u8,
+    /// The G-key remaps (device-side divert, `0x8010`/`0x1B04`): one row per
+    /// bound key (G1–G5 / M1–M3 / MR, stable indices 1..=9).
+    pub gkeys: Vec<ButtonMapping>,
+    /// The standard-key remaps (host-side capture table).
+    pub keys: Vec<ButtonMapping>,
+    /// The host info (read-only in v1): `(host_count, current_host)` —
+    /// `(0, 0)` when the feature is absent or unreadable (the tab shows
+    /// "unknown", never crashes).
+    pub host_count: u8,
+    pub current_host: u8,
+    /// The on-board panel's read state (read-only in v1, "writable in v1.1").
+    pub onboard: OnboardState,
+}
+
+/// The PRO X tab's read state (ticket #21): the active Profile's stored PRO X
+/// configuration. Mirrors `hidra_ui::ProXState`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, zbus::Type)]
+pub struct ProXState {
+    /// The stored 10-band EQ gains in dB (feature `0x8310`, signed i8).
+    pub eq: Vec<i8>,
+    /// The stored sidetone level, 0..=100 (feature `0x8300`).
+    pub sidetone: u8,
+}
+
 /// The Core's D-Bus API state: the Config store plus the runtime active
 /// Profile id, the focus state, the per-app switching state, and the
 /// observables the UI shell reads (devices, conflicts, shutdown).
@@ -461,45 +494,9 @@ impl CoreApi {
     /// the hardware validation, T13). The mode is Core-managed, never
     /// user-toggled; writing on-board profiles is v1.1.
     pub async fn get_onboard_state(&self) -> Result<OnboardState, CoreError> {
-        let unknown = || OnboardState {
-            mode: "unknown".to_string(),
-            profiles: Vec::new(),
-        };
-        let Some(runtime) = self.runtime.clone() else {
-            return Ok(unknown());
-        };
-        let mut rt = runtime.lock().unwrap();
-        let Some(g502) = rt
-            .devices_mut()
-            .iter_mut()
-            .find(|d| d.kind() == crate::device::DeviceKind::G502X)
-        else {
-            return Ok(unknown());
-        };
-        use crate::remap::spy::{FEATURE_ONBOARD_PROFILES, MODE_HOST, MODE_ONBOARD};
-        // The mode cell (0x8100 fn 0x00 info): 1 = On-Board, 2 = Host.
-        let mode = match g502.read(FEATURE_ONBOARD_PROFILES, 0x00) {
-            Ok(bytes) if !bytes.is_empty() => match bytes[0] {
-                MODE_ONBOARD => "onboard",
-                MODE_HOST => "host",
-                _ => "unknown",
-            },
-            _ => "unknown",
-        };
-        // The on-board profile list (0x8100 fn 0x50): the fixture encoding
-        // documented on `hidra_core::device::fake::decode_onboard_profiles`.
-        let profiles = match g502.read(FEATURE_ONBOARD_PROFILES, 0x50) {
-            Ok(bytes) => crate::device::fake::decode_onboard_profiles(&bytes)
-                .unwrap_or_default()
-                .into_iter()
-                .map(|(name, active)| OnboardProfile { name, active })
-                .collect(),
-            Err(_) => Vec::new(),
-        };
-        Ok(OnboardState {
-            mode: mode.to_string(),
-            profiles,
-        })
+        Ok(self
+            .onboard_state_of(crate::device::DeviceKind::G502X)
+            .await)
     }
 
     /// Set the mouse DPI (ticket #20): validated against the ADJUSTABLE DPI
@@ -509,6 +506,192 @@ impl CoreApi {
         let dpi = crate::detection::validate_dpi(u32::from(dpi)).map_err(CoreError::Config)?;
         self.edit_active_g502(|g| {
             g.dpi = dpi;
+            Ok(())
+        })
+        .await
+    }
+
+    // ------------------------------------------------------------------
+    // G915 tab (ticket #21): the reads + the immediate-push edits. Same
+    // contract as the G502 X tab: every device-facing edit persists through
+    // the Config store first (the source of truth, ADR-0004) and then pushes
+    // through the shared runtime; a failed push comes back as a `Device`
+    // error (the UI's toast) and lands in the runtime's write history either
+    // way. The host-side edits (standard keys) persist only.
+    // ------------------------------------------------------------------
+
+    /// The active Profile's stored G915 configuration — the tab's read state
+    /// (brightness, report rate, both remap tables) + the read-only device
+    /// facts (host info, on-board panel — the G915's own 0x8100 cells).
+    pub async fn get_g915_state(&self) -> Result<G915State, CoreError> {
+        let manager = self.manager();
+        let profile = manager.active().map_err(CoreError::from_store)?;
+        let (host_count, current_host) = crate::detection::transport::read_g915_host_info()
+            .await
+            .unwrap_or((0, 0));
+        Ok(G915State {
+            brightness: profile.g915.brightness,
+            report_rate_ms: profile.g915.report_rate,
+            gkeys: g915_gkey_rows(&profile),
+            keys: g915_key_rows(&profile),
+            host_count,
+            current_host,
+            onboard: self.onboard_state_of(crate::device::DeviceKind::G915).await,
+        })
+    }
+
+    /// Set the G915's LED brightness (feature `0x8040`, 0..=100): persisted in
+    /// the active Profile and pushed immediately — the re-read confirms the
+    /// device value changed.
+    pub async fn set_g915_brightness(&self, level: u8) -> Result<(), CoreError> {
+        if level > 100 {
+            return Err(CoreError::Config(format!(
+                "brightness {level} is outside the supported 0..=100"
+            )));
+        }
+        self.edit_active_g915(|g| {
+            g.brightness = level;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Set the G915's report rate (feature `0x8060`, 1..=8 ms): persisted and
+    /// pushed immediately.
+    pub async fn set_g915_polling_rate(&self, ms: u8) -> Result<(), CoreError> {
+        if !(1..=8).contains(&ms) {
+            return Err(CoreError::Config(format!(
+                "report rate {ms} ms is outside the supported 1..=8 ms"
+            )));
+        }
+        self.edit_active_g915(|g| {
+            g.report_rate = ms;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Bind a G-key (G1–G5 / M1–M3 / MR, stable indices 1..=9) to an action
+    /// (ticket #21): persisted in the active Profile's `gkey_mappings` and
+    /// pushed immediately — the standing re-arm writes the device-side divert
+    /// (the binding-gated push, `crate::remap::rearm`; the remap survives
+    /// re-enumeration because every Activation re-pushes the divert).
+    pub async fn set_g915_gkey_mapping(
+        &self,
+        key: u16,
+        kind: &str,
+        arg: &str,
+    ) -> Result<(), CoreError> {
+        if crate::remap::gkey::gkey_value(key).is_none() {
+            return Err(CoreError::Config(format!(
+                "G-key index {key} is out of range (1..=9: G1–G5, M1–M3, MR)"
+            )));
+        }
+        let action = parse_mapping_action(kind, arg)?;
+        self.edit_active_g915(move |g| {
+            let _ = crate::remap::gkey::apply_gkey_mapping(
+                g,
+                &crate::remap::gkey::gkey_value(key).expect("validated above"),
+                action,
+            );
+            Ok(())
+        })
+        .await
+    }
+
+    /// Remove a G-key's binding (the key falls back to its on-board macro on
+    /// the next re-arm push), persisted and pushed immediately.
+    pub async fn clear_g915_gkey_mapping(&self, key: u16) -> Result<(), CoreError> {
+        self.edit_active_g915(move |g| {
+            g.gkey_mappings
+                .retain(|m| m.input != crate::config::MappingInput::Button(key));
+            Ok(())
+        })
+        .await
+    }
+
+    /// Bind a standard key (an evdev key code) to an action in the active
+    /// Profile's host-side capture table (ticket #21). Not device-facing: the
+    /// `hidra capture` engine picks the table up at its next start (the same
+    /// contract as the CLI's `mapping set`), so the edit only persists.
+    pub async fn set_g915_key_mapping(
+        &self,
+        key: u16,
+        kind: &str,
+        arg: &str,
+    ) -> Result<(), CoreError> {
+        let action = parse_mapping_action(kind, arg)?;
+        self.edit_active_g915(move |g| {
+            g.key_mappings
+                .retain(|m| m.input != crate::config::MappingInput::Key(key));
+            g.key_mappings.push(crate::config::Mapping {
+                input: crate::config::MappingInput::Key(key),
+                action,
+            });
+            Ok(())
+        })
+        .await
+    }
+
+    /// Remove a standard key's binding from the host-side capture table (not
+    /// device-facing — persists only).
+    pub async fn clear_g915_key_mapping(&self, key: u16) -> Result<(), CoreError> {
+        self.edit_active_g915(move |g| {
+            g.key_mappings
+                .retain(|m| m.input != crate::config::MappingInput::Key(key));
+            Ok(())
+        })
+        .await
+    }
+
+    // ------------------------------------------------------------------
+    // PRO X tab (ticket #21): the reads + the immediate-push edits. The EQ
+    // (0x8310) goes over the raw V1 wire (the dump reports V1; openlogi's
+    // typed feature is V2-only) and the sidetone (0x8300) over the typed
+    // feature — both in `detection::transport`, pushed through the same
+    // runtime/strict-push contract as the other tabs.
+    // ------------------------------------------------------------------
+
+    /// The active Profile's stored PRO X configuration — the tab's read state
+    /// (the 10 EQ bands + the sidetone level).
+    pub async fn get_prox_state(&self) -> Result<ProXState, CoreError> {
+        let manager = self.manager();
+        let profile = manager.active().map_err(CoreError::from_store)?;
+        Ok(ProXState {
+            eq: profile.prox.eq.clone(),
+            sidetone: profile.prox.sidetone,
+        })
+    }
+
+    /// Set the PRO X's EQ band gains (feature `0x8310`): the full 10-band
+    /// vector (every band, signed i8 dB), persisted and pushed immediately —
+    /// the raw V1 write carries the whole set (the feature has no per-band
+    /// write). A band outside the signed range is a Config error.
+    pub async fn set_prox_eq(&self, gains: Vec<i8>) -> Result<(), CoreError> {
+        if gains.len() != crate::config::EQ_BANDS {
+            return Err(CoreError::Config(format!(
+                "the EQ edit carries {} bands, the feature has {}",
+                gains.len(),
+                crate::config::EQ_BANDS
+            )));
+        }
+        self.edit_active_prox(|g| {
+            g.eq = gains;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Set the PRO X's sidetone level (feature `0x8300`, 0..=100): persisted
+    /// and pushed immediately — the device's echo is the confirmation.
+    pub async fn set_prox_sidetone(&self, level: u8) -> Result<(), CoreError> {
+        if level > 100 {
+            return Err(CoreError::Config(format!(
+                "sidetone {level} is outside the supported 0..=100"
+            )));
+        }
+        self.edit_active_prox(|g| {
+            g.sidetone = level;
             Ok(())
         })
         .await
@@ -893,6 +1076,51 @@ impl CoreApi {
         *self.active.lock().unwrap() = Some(id);
     }
 
+    /// The on-board state of one Device kind (ticket #21): the same read the
+    /// G502 X panel does, parameterized by kind so the G915 tab reads **its**
+    /// Device's on-board cells (the G915 carries 0x8100 too). Lives in this
+    /// plain (non-`#[interface]`) impl: its `DeviceKind` argument is not a
+    /// D-Bus type, and the `#[interface]` macro generates a dispatch for
+    /// **every** method of the annotated impl (a private method included —
+    /// zbus 6 does not filter on visibility), which would not compile.
+    async fn onboard_state_of(&self, kind: crate::device::DeviceKind) -> OnboardState {
+        let unknown = || OnboardState {
+            mode: "unknown".to_string(),
+            profiles: Vec::new(),
+        };
+        let Some(runtime) = self.runtime.clone() else {
+            return unknown();
+        };
+        let mut rt = runtime.lock().unwrap();
+        let Some(device) = rt.devices_mut().iter_mut().find(|d| d.kind() == kind) else {
+            return unknown();
+        };
+        use crate::remap::spy::{FEATURE_ONBOARD_PROFILES, MODE_HOST, MODE_ONBOARD};
+        // The mode cell (0x8100 fn 0x00 info): 1 = On-Board, 2 = Host.
+        let mode = match device.read(FEATURE_ONBOARD_PROFILES, 0x00) {
+            Ok(bytes) if !bytes.is_empty() => match bytes[0] {
+                MODE_ONBOARD => "onboard",
+                MODE_HOST => "host",
+                _ => "unknown",
+            },
+            _ => "unknown",
+        };
+        // The on-board profile list (0x8100 fn 0x50): the fixture encoding
+        // documented on `hidra_core::device::fake::decode_onboard_profiles`.
+        let profiles = match device.read(FEATURE_ONBOARD_PROFILES, 0x50) {
+            Ok(bytes) => crate::device::fake::decode_onboard_profiles(&bytes)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(name, active)| OnboardProfile { name, active })
+                .collect(),
+            Err(_) => Vec::new(),
+        };
+        OnboardState {
+            mode: mode.to_string(),
+            profiles,
+        }
+    }
+
     /// A [`ProfileManager`] over the same Config store root (the edit-side
     /// methods read/write through it — the store is the single source of
     /// truth, ADR-0004).
@@ -1011,6 +1239,28 @@ impl CoreApi {
         f: impl FnOnce(&mut crate::config::G502XConfig) -> Result<(), CoreError>,
     ) -> Result<(), CoreError> {
         let id = self.edit_active_profile(move |p| f(&mut p.g502_x)).await?;
+        self.push_profile_strict(&id).await
+    }
+
+    /// Edit the active Profile's G915 configuration, persist it, and push
+    /// immediately (ticket #21's device-facing edits): same contract as
+    /// [`Self::edit_active_g502`].
+    async fn edit_active_g915(
+        &self,
+        f: impl FnOnce(&mut crate::config::G915Config) -> Result<(), CoreError>,
+    ) -> Result<(), CoreError> {
+        let id = self.edit_active_profile(move |p| f(&mut p.g915)).await?;
+        self.push_profile_strict(&id).await
+    }
+
+    /// Edit the active Profile's PRO X configuration, persist it, and push
+    /// immediately (ticket #21's device-facing edits): same contract as
+    /// [`Self::edit_active_g502`].
+    async fn edit_active_prox(
+        &self,
+        f: impl FnOnce(&mut crate::config::ProXConfig) -> Result<(), CoreError>,
+    ) -> Result<(), CoreError> {
+        let id = self.edit_active_profile(move |p| f(&mut p.prox)).await?;
         self.push_profile_strict(&id).await
     }
 
@@ -1169,6 +1419,65 @@ fn g502_state_of(profile: &crate::config::Profile) -> G502State {
         slot_map,
         macros,
     }
+}
+
+/// The G915 tab's G-key rows (ticket #21): the active Profile's `gkey_mappings`
+/// as table rows (the stable key index as `input`, sorted), in the same
+/// `ButtonMapping` shape the G502 X tables use.
+fn g915_gkey_rows(profile: &crate::config::Profile) -> Vec<ButtonMapping> {
+    let mut rows: Vec<ButtonMapping> = profile
+        .g915
+        .gkey_mappings
+        .iter()
+        .map(|m| {
+            let input = match m.input {
+                crate::config::MappingInput::Key(code)
+                | crate::config::MappingInput::Button(code) => code,
+            };
+            let (kind, arg) = match &m.action {
+                crate::config::MappingAction::Key { code } => ("key", code.to_string()),
+                crate::config::MappingAction::Click { button } => ("click", button.to_string()),
+                crate::config::MappingAction::Macro { id } => ("macro", id.clone()),
+                crate::config::MappingAction::None => ("none", String::new()),
+            };
+            ButtonMapping {
+                input,
+                kind: kind.to_string(),
+                arg,
+            }
+        })
+        .collect();
+    rows.sort_by_key(|m| m.input);
+    rows
+}
+
+/// The G915 tab's standard-key rows (ticket #21): the active Profile's
+/// `key_mappings` as table rows (the evdev key code as `input`, sorted).
+fn g915_key_rows(profile: &crate::config::Profile) -> Vec<ButtonMapping> {
+    let mut rows: Vec<ButtonMapping> = profile
+        .g915
+        .key_mappings
+        .iter()
+        .map(|m| {
+            let input = match m.input {
+                crate::config::MappingInput::Key(code)
+                | crate::config::MappingInput::Button(code) => code,
+            };
+            let (kind, arg) = match &m.action {
+                crate::config::MappingAction::Key { code } => ("key", code.to_string()),
+                crate::config::MappingAction::Click { button } => ("click", button.to_string()),
+                crate::config::MappingAction::Macro { id } => ("macro", id.clone()),
+                crate::config::MappingAction::None => ("none", String::new()),
+            };
+            ButtonMapping {
+                input,
+                kind: kind.to_string(),
+                arg,
+            }
+        })
+        .collect();
+    rows.sort_by_key(|m| m.input);
+    rows
 }
 
 /// Parse a `(kind, arg)` action pair (the D-Bus surface's spelling of the CLI

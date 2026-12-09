@@ -89,8 +89,9 @@ async function editOrToast(cmd, args) {
 // ---------------------------------------------------------------- tabs
 
 // Tab switching (the pane show/hide the CSS drives via [hidden]).
+const TABS = ["profiles", "g502x", "g915", "prox"];
 function showTab(name) {
-  for (const tab of ["profiles", "g502x"]) {
+  for (const tab of TABS) {
     $(`tab-${tab}`).classList.toggle("active", tab === name);
     $(`pane-${tab}`).hidden = tab !== name;
   }
@@ -98,6 +99,8 @@ function showTab(name) {
 
 $("tab-profiles").onclick = () => showTab("profiles");
 $("tab-g502x").onclick = () => showTab("g502x");
+$("tab-g915").onclick = () => showTab("g915");
+$("tab-prox").onclick = () => showTab("prox");
 
 // ---------------------------------------------------------------- profiles
 
@@ -640,6 +643,257 @@ function renderOnboard() {
   }
 }
 
+// ---------------------------------------------------------------- G915 tab
+
+// The tab's read state: is the G915 present, and is it online?
+function g915Device() {
+  return state.devices.find((d) => d.kind === "G915") || null;
+}
+
+// The G-key rows, in the report order the divert uses (stable indices:
+// G1–G5 = 1..5, M1–M3 = 6..8, MR = 9).
+const GKEY_LABELS = ["G1", "G2", "G3", "G4", "G5", "M1", "M2", "M3", "MR"];
+
+// The EQ presets: G HUB's 5-band presentation mapped onto the feature's 10
+// real bands (a UI decision — the 5 low bands and the 5 high bands; the
+// dB values are the UI's own, applied in one write to all 10 bands).
+const EQ_PRESETS = [
+  { name: "Flat", gains: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0] },
+  { name: "Vocal", gains: [-3, -2, 0, 3, 5, 4, 2, 0, -2, -3] },
+  { name: "Bass", gains: [6, 6, 4, 2, 0, -1, -1, 0, 0, 0] },
+  { name: "Treble", gains: [0, 0, 0, 0, 1, 2, 4, 6, 6, 6] },
+];
+
+function renderG915() {
+  const dev = g915Device();
+  const g = state.g915;
+  const online = dev ? dev.online : false;
+
+  // Header: battery + offline badge; offline = greyed + badge, nothing editable.
+  $("pane-g915").classList.toggle("greyed", !online);
+  $("g915-offline").hidden = online;
+  $("g915-offline-hint").hidden = online;
+  const batt = $("g915-battery");
+  if (dev && dev.online) {
+    batt.textContent = dev.battery ? `Battery ${dev.battery}` : "battery unknown";
+    batt.hidden = false;
+  } else {
+    batt.hidden = true;
+  }
+  const disabled = !online;
+  for (const el of document.querySelectorAll("#pane-g915 input, #pane-g915 select, #pane-g915 button")) {
+    el.disabled = disabled;
+  }
+
+  renderG915Brightness(g, disabled);
+  renderG915Polling(g, disabled);
+  renderG915GkeyTable(g, disabled);
+  renderG915KeyTable(g, disabled);
+  renderG915Host(g);
+  renderG915Onboard(g.onboard);
+}
+
+function renderG915Brightness(g, disabled) {
+  const slider = $("g915-brightness-slider");
+  slider.value = g.brightness;
+  slider.disabled = disabled;
+  $("g915-brightness-value").textContent = `${g.brightness}%`;
+}
+
+function renderG915Polling(g, disabled) {
+  const sel = $("g915-polling-rate");
+  sel.value = String(g.report_rate_ms);
+  sel.disabled = disabled;
+  sel.onchange = () => editOrToast("set_g915_polling_rate", { ms: Number(sel.value) });
+}
+
+// The G-key table: every row is always shown (unbound rows carry a "none"
+// editor — binding a key is the divert, the standing re-arm re-pushes it on
+// every Activation).
+function renderG915GkeyTable(g, disabled) {
+  const tbody = $("g915-gkey-table").querySelector("tbody");
+  tbody.replaceChildren();
+  for (let index = 1; index <= 9; index++) {
+    const mapping = g.gkeys.find((m) => m.input === index) || null;
+    const tr = document.createElement("tr");
+    const label = document.createElement("td");
+    label.textContent = GKEY_LABELS[index - 1];
+    tr.appendChild(label);
+    tr.appendChild(
+      actionEditor(
+        mapping,
+        (kind, arg) => editOrToast("set_g915_gkey_mapping", { key: index, kind, arg }),
+        () => editOrToast("clear_g915_gkey_mapping", { key: index }),
+        disabled
+      )
+    );
+    tbody.appendChild(tr);
+  }
+}
+
+// The standard-key table: the learned host-side capture rows only (a row
+// without a binding is noise — the `hidra capture` engine fills it in).
+function renderG915KeyTable(g, disabled) {
+  const tbody = $("g915-key-table").querySelector("tbody");
+  tbody.replaceChildren();
+  for (const mapping of g.keys) {
+    const tr = document.createElement("tr");
+    const label = document.createElement("td");
+    label.textContent = `Key ${mapping.input}`;
+    tr.appendChild(label);
+    tr.appendChild(
+      actionEditor(
+        mapping,
+        (kind, arg) => editOrToast("set_g915_key_mapping", { key: mapping.input, kind, arg }),
+        () => editOrToast("clear_g915_key_mapping", { key: mapping.input }),
+        disabled
+      )
+    );
+    tbody.appendChild(tr);
+  }
+}
+
+// The read-only host info (feature 0x1814): the current host index (0-based,
+// 0 when the read degrades — then the badge says "unknown").
+function renderG915Host(g) {
+  const badge = $("g915-host");
+  badge.textContent =
+    g.host_count > 0
+      ? `${g.current_host + 1} of ${g.host_count}`
+      : "unknown";
+}
+
+function renderG915Onboard(o) {
+  $("g915-onboard-mode").textContent = o.mode;
+  const list = $("g915-onboard-list");
+  list.replaceChildren();
+  for (const p of o.profiles) {
+    const li = document.createElement("li");
+    const name = document.createElement("span");
+    name.className = "name";
+    name.textContent = p.name;
+    li.appendChild(name);
+    if (p.active) {
+      const tag = document.createElement("span");
+      tag.className = "tag";
+      tag.textContent = "Active";
+      li.appendChild(tag);
+    }
+    list.appendChild(li);
+  }
+}
+
+// ---------------------------------------------------------------- PRO X tab
+
+// The tab's read state: is the PRO X present, and is it online?
+function proxDevice() {
+  return state.devices.find((d) => d.kind === "PRO X") || null;
+}
+
+// Pending EQ gains (one debounced write per drag burst) and the band
+// sliders' current values.
+let proxGainValues = null;
+let eqTimer = null;
+
+function renderProX() {
+  const dev = proxDevice();
+  const p = state.prox;
+  const online = dev ? dev.online : false;
+
+  // Header: battery + offline badge; offline = greyed + badge, nothing editable.
+  $("pane-prox").classList.toggle("greyed", !online);
+  $("prox-offline").hidden = online;
+  $("prox-offline-hint").hidden = online;
+  const batt = $("prox-battery");
+  if (dev && dev.online) {
+    batt.textContent = dev.battery ? `Battery ${dev.battery}` : "battery unknown";
+    batt.hidden = false;
+  } else {
+    batt.hidden = true;
+  }
+  const disabled = !online;
+  for (const el of document.querySelectorAll("#pane-prox input, #pane-prox select, #pane-prox button")) {
+    el.disabled = disabled;
+  }
+
+  proxGainValues = p.eq;
+  renderEqPresets(p.eq, disabled);
+  renderEqBands(p.eq, disabled);
+  renderProXSidetone(p, disabled);
+}
+
+function renderEqPresets(eq, disabled) {
+  const chips = $("prox-eq-presets");
+  chips.replaceChildren();
+  const badge = $("prox-eq-preset");
+  const isFlat = EQ_PRESETS[0].gains.every((v, i) => eq[i] === v);
+  badge.textContent = isFlat ? "Flat" : "Custom";
+  for (const preset of EQ_PRESETS) {
+    const chip = document.createElement("button");
+    chip.type = "button";
+    const active = preset.gains.every((v, i) => eq[i] === v);
+    chip.className = active ? "tag preset-active" : "tag";
+    chip.textContent = preset.name;
+    chip.disabled = disabled;
+    chip.onclick = () => {
+      proxGainValues = [...preset.gains];
+      renderEqBands(proxGainValues, disabled);
+      editOrToast("set_prox_eq", { gains: proxGainValues });
+    };
+    chips.appendChild(chip);
+  }
+}
+
+// The 10 band sliders: signed dB (−12..+12), a drag debounced ~500 ms — the
+// whole vector lands in one write (the feature has no per-band write).
+function renderEqBands(eq, disabled) {
+  const wrap = $("prox-eq-bands");
+  wrap.replaceChildren();
+  for (let band = 0; band < 10; band++) {
+    const row = document.createElement("div");
+    row.className = "eq-band";
+    const label = document.createElement("label");
+    label.textContent = `Band ${band + 1}`;
+    const slider = document.createElement("input");
+    slider.type = "range";
+    slider.min = "-12";
+    slider.max = "12";
+    slider.step = "1";
+    slider.value = String(eq[band] ?? 0);
+    slider.disabled = disabled;
+    const value = document.createElement("span");
+    value.className = "eq-value";
+    value.textContent = `${eq[band] ?? 0} dB`;
+    slider.oninput = () => {
+      value.textContent = `${slider.value} dB`;
+      proxGainValues[band] = Number(slider.value);
+      scheduleEqPush(disabled);
+    };
+    row.appendChild(label);
+    row.appendChild(slider);
+    row.appendChild(value);
+    wrap.appendChild(row);
+  }
+}
+
+// The debounced EQ write: one push per drag burst, the last vector wins.
+function scheduleEqPush(disabled) {
+  if (disabled) return;
+  clearTimeout(eqTimer);
+  eqTimer = setTimeout(() => {
+    if (proxGainValues) {
+      editOrToast("set_prox_eq", { gains: proxGainValues });
+    }
+  }, 500);
+}
+
+function renderProXSidetone(p, disabled) {
+  const slider = $("prox-sidetone-slider");
+  slider.value = p.sidetone;
+  slider.disabled = disabled;
+  $("prox-sidetone-value").textContent = `${p.sidetone}`;
+}
+
 // ---------------------------------------------------------------- wiring
 
 function render() {
@@ -648,6 +902,8 @@ function render() {
   renderBindingEditor();
   renderDevices();
   renderG502X();
+  renderG915();
+  renderProX();
 }
 
 $("btn-create").onclick = async () => {
@@ -677,6 +933,22 @@ $("dpi-slider").addEventListener("change", () => {
 });
 $("dpi-slider").addEventListener("input", () => {
   $("dpi-value").textContent = `${$("dpi-slider").value} DPI`;
+});
+
+// G915 brightness slider: push on release, same rule as the DPI slider.
+$("g915-brightness-slider").addEventListener("change", () => {
+  editOrToast("set_g915_brightness", { level: Number($("g915-brightness-slider").value) });
+});
+$("g915-brightness-slider").addEventListener("input", () => {
+  $("g915-brightness-value").textContent = `${$("g915-brightness-slider").value}%`;
+});
+
+// PRO X sidetone slider: push on release (the echo confirms the write).
+$("prox-sidetone-slider").addEventListener("change", () => {
+  editOrToast("set_prox_sidetone", { level: Number($("prox-sidetone-slider").value) });
+});
+$("prox-sidetone-slider").addEventListener("input", () => {
+  $("prox-sidetone-value").textContent = $("prox-sidetone-slider").value;
 });
 
 $("btn-add-macro").onclick = () => {

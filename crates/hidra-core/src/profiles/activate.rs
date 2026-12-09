@@ -37,10 +37,14 @@ use super::history::{Outcome, WriteEntry, WriteHistory};
 pub const FEATURE_ADJUSTABLE_DPI: u16 = 0x2201;
 /// BRIGHTNESS CONTROL (the G915's LED brightness).
 pub const FEATURE_BRIGHTNESS: u16 = 0x8040;
-/// REPORT RATE (the G502 X's polling rate, feature `0x8060`).
+/// REPORT RATE (the G502 X's / G915's polling rate, feature `0x8060`).
 pub const FEATURE_REPORT_RATE: u16 = 0x8060;
 /// HIRES WHEEL (the G502 X's high-resolution scrolling, feature `0x2121`).
 pub const FEATURE_HIRES_WHEEL: u16 = 0x2121;
+/// EQUALIZER (the PRO X's 10-band EQ, feature `0x8310`).
+pub const FEATURE_EQUALIZER: u16 = 0x8310;
+/// SIDETONE (the PRO X's sidetone level, feature `0x8300`).
+pub const FEATURE_SIDETONE: u16 = 0x8300;
 
 /// The register of the current-DPI cell of ADJUSTABLE DPI (2 bytes, LE).
 pub const REG_DPI_CURRENT: u8 = 0x00;
@@ -53,6 +57,11 @@ pub const REG_REPORT_RATE: u8 = 0x00;
 /// `0x01`, resolution `0x02`, inverted `0x04` — plus the firmware-owned
 /// extension flags).
 pub const REG_HIRES_WHEEL_MODE: u8 = 0x01;
+/// The register of the EQ gains cell of EQUALIZER (10 signed i8 gains, the
+/// fixture's all-zero flat shape).
+pub const REG_EQ_GAINS: u8 = 0x00;
+/// The register of the sidetone cell of SIDETONE (1 byte, 0..=100).
+pub const REG_SIDETONE: u8 = 0x00;
 
 /// The documented resolution bit of the HIRES WHEEL mode byte (openlogi
 /// `WheelMode::RESOLUTION`): set = High ("smooth"), clear = Low ("normal").
@@ -89,9 +98,9 @@ pub struct Push {
 
 /// The push set the active Profile asks of one Device, by kind.
 ///
-/// v1 surface (tickets #15 + #20): the G502 X's DPI, polling rate, and HiRes
-/// wheel; the G915's brightness. The remaining per-feature writes (EQ,
-/// sidetone, …) land with their tickets and extend this mapping.
+/// v1 surface (tickets #15 + #20 + #21): the G502 X's DPI, polling rate, and
+/// HiRes wheel; the G915's brightness and report rate; the PRO X's EQ and
+/// sidetone. The remaining per-feature writes extend this mapping.
 #[must_use]
 pub fn device_pushes(kind: DeviceKind, profile: &Profile) -> Vec<Push> {
     match kind {
@@ -114,14 +123,42 @@ pub fn device_pushes(kind: DeviceKind, profile: &Profile) -> Vec<Push> {
                 value: hires_mode_cell(profile.g502_x.hires_wheel),
             },
         ],
-        DeviceKind::G915 => vec![Push {
-            feature: FEATURE_BRIGHTNESS,
-            register: REG_BRIGHTNESS,
-            value: vec![profile.g915.brightness],
-        }],
-        // PRO X: EQ (0x8310) + sidetone (0x8300) writes land in T7; no push
-        // yet, so the headset is skipped rather than half-pushed.
-        DeviceKind::ProX => Vec::new(),
+        DeviceKind::G915 => vec![
+            Push {
+                feature: FEATURE_BRIGHTNESS,
+                register: REG_BRIGHTNESS,
+                value: vec![profile.g915.brightness],
+            },
+            Push {
+                feature: FEATURE_REPORT_RATE,
+                register: REG_REPORT_RATE,
+                // Same clamp as the G502 X's rate (1..=8 ms). Caveat (r2
+                // §1.2): in on-board mode the 0x8100 profile's own rate may
+                // win over this push — the write lands either way (ticket
+                // #21 says push; the PR notes the caveat).
+                value: vec![profile.g915.report_rate.clamp(1, 8)],
+            },
+        ],
+        DeviceKind::ProX => vec![
+            Push {
+                feature: FEATURE_EQUALIZER,
+                register: REG_EQ_GAINS,
+                // The 10 signed gains, clamped to the EQ_BANDS length so a
+                // stale or hand-edited Profile can never push a short vector.
+                value: profile
+                    .prox
+                    .eq
+                    .iter()
+                    .take(crate::config::EQ_BANDS)
+                    .map(|g| g.to_le_bytes()[0])
+                    .collect(),
+            },
+            Push {
+                feature: FEATURE_SIDETONE,
+                register: REG_SIDETONE,
+                value: vec![profile.prox.sidetone],
+            },
+        ],
     }
 }
 
@@ -476,17 +513,89 @@ mod tests {
     }
 
     #[test]
+    fn the_prox_pushes_its_eq_and_sidetone() {
+        // Ticket #21: the PRO X's push set carries the EQ (0x8310) + sidetone
+        // (0x8300) writes — each verifiable by re-read on the fake. The
+        // fixture holds all-zero EQ + sidetone 0, so a Profile with an edited
+        // EQ + sidetone lands both.
+        let h = Harness::new("proxpush");
+        let mut profile = h.manager.active().unwrap();
+        profile.prox.eq = vec![3, -2, 0, 1, -1, 0, 2, -3, 0, 1];
+        profile.prox.sidetone = 40;
+        let mut prox = FakeDevice::pro_x();
+
+        let mut engine = Activate::new(vec![&mut prox as &mut dyn Device], h.history.clone());
+        let outcome = engine.run(&profile);
+        assert!(outcome.all_succeeded());
+
+        // Re-read: the EQ cell carries the 10 signed gains (bit-identical to
+        // their two's complement), the sidetone cell the level.
+        let eq = prox.read(FEATURE_EQUALIZER, REG_EQ_GAINS).unwrap();
+        assert_eq!(
+            eq,
+            vec![
+                3u8,
+                (-2i8) as u8,
+                0,
+                1,
+                (-1i8) as u8,
+                0,
+                2,
+                (-3i8) as u8,
+                0,
+                1
+            ]
+        );
+        assert_eq!(prox.read(FEATURE_SIDETONE, REG_SIDETONE).unwrap(), vec![40]);
+        h.cleanup();
+    }
+
+    #[test]
+    fn the_g915_pushes_brightness_and_report_rate() {
+        // Ticket #21: the G915's push set carries the brightness (0x8040) and
+        // the report rate (0x8060) — the fake holds brightness 50 / rate 1 ms,
+        // so an edited Profile lands both.
+        let h = Harness::new("g915push");
+        let mut profile = h.manager.active().unwrap();
+        profile.g915.brightness = 80;
+        profile.g915.report_rate = 2;
+        let mut g915 = FakeDevice::g915();
+
+        let mut engine = Activate::new(vec![&mut g915 as &mut dyn Device], h.history.clone());
+        let outcome = engine.run(&profile);
+        assert!(outcome.all_succeeded());
+
+        assert_eq!(
+            g915.read(FEATURE_BRIGHTNESS, REG_BRIGHTNESS).unwrap(),
+            vec![80]
+        );
+        assert_eq!(
+            g915.read(FEATURE_REPORT_RATE, REG_REPORT_RATE).unwrap(),
+            vec![0x02]
+        );
+        h.cleanup();
+    }
+
+    #[test]
     fn a_device_with_no_push_set_is_skipped() {
-        // The PRO X has no v1 push surface yet: present, online, and still
-        // produces no write and no failure.
+        // The PRO X now has a push surface (ticket #21: EQ + sidetone); the
+        // skip case is kept for a kind whose push set is empty. The default
+        // Profile's EQ (all-zero) and sidetone (0) already match the fixture,
+        // so the run is the idempotent no-op success — no write, no failure.
         let h = Harness::new("skipped");
         let profile = h.manager.active().unwrap();
         let mut prox = FakeDevice::pro_x();
         let mut engine = Activate::new(vec![&mut prox as &mut dyn Device], h.history.clone());
         let outcome = engine.run(&profile);
         assert_eq!(outcome.devices_considered, vec![DeviceKind::ProX]);
-        assert!(outcome.writes_attempted.is_empty());
-        assert!(h.history.is_empty());
+        // Both pushes were attempted (the read-back skipped the writes).
+        assert_eq!(outcome.writes_attempted.len(), 2);
+        assert!(outcome.all_succeeded());
+        assert_eq!(
+            prox.write_count(),
+            0,
+            "the fixture already holds the values"
+        );
         h.cleanup();
     }
 
@@ -496,18 +605,19 @@ mod tests {
         let profile = h.manager.active().unwrap();
         let mut g502 = FakeDevice::g502x();
         let mut g915 = FakeDevice::g915();
+        let mut prox = FakeDevice::pro_x();
         let mut engine = Activate::new(
-            vec![&mut g502 as &mut dyn Device, &mut g915],
+            vec![&mut g502 as &mut dyn Device, &mut g915, &mut prox],
             h.history.clone(),
         );
         let outcome = engine.run(&profile);
         assert_eq!(
             outcome.devices_considered,
-            vec![DeviceKind::G502X, DeviceKind::G915]
+            vec![DeviceKind::G502X, DeviceKind::G915, DeviceKind::ProX]
         );
-        // The G502 X owes three pushes (DPI, report rate, HiRes wheel) and the
-        // G915 one (brightness).
-        assert_eq!(outcome.writes_attempted.len(), 4);
+        // The G502 X owes three pushes (DPI, report rate, HiRes wheel), the
+        // G915 two (brightness, report rate) and the PRO X two (EQ, sidetone).
+        assert_eq!(outcome.writes_attempted.len(), 7);
         h.cleanup();
     }
 }
