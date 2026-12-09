@@ -5,6 +5,7 @@ members = [
     "crates/hidra-hidpp",
     "crates/hidra-ext",
     "crates/hidra-ui",
+    "crates/hidra-app",
 ]
 
 [workspace.package]
@@ -32,6 +33,11 @@ openlogi-hidpp = "0.9.0"
 async-hid = "0.5.3"
 # Host-side input (uinput / evdev) — pure Rust.
 evdev = "0.13"
+# Tauri 2 UI (spec §6 / research r1-C §7): the tray-icon feature + linux-ksni
+# (the StatusNotifierItem tray, Tauri 2.13); the single-instance plugin gives
+# the second-launch focus hand-off over D-Bus. Versions pinned per r1-C.
+tauri = { version = "2.13", features = ["tray-icon", "linux-ksni"] }
+tauri-plugin-single-instance = "2.5"
 
 [profile.release]
 opt-level = 2
