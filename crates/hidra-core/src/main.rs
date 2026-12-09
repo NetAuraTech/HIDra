@@ -325,8 +325,13 @@ async fn run() -> anyhow::Result<()> {
         Vec::new(),
     )));
     // The API is built first so the focus task can move its per-app state
-    // (the UI reads it through `GetPerAppState`).
-    let api = CoreApi::with_focus_state(root.clone(), std::sync::Arc::clone(&focus_state));
+    // (the UI reads it through `GetPerAppState`). The shared runtime is
+    // attached so the D-Bus edit side pushes immediately through it
+    // (ADR-0004 — the Core owns every device-facing push).
+    let api = std::sync::Arc::new(
+        CoreApi::with_focus_state(root.clone(), std::sync::Arc::clone(&focus_state))
+            .with_runtime(std::sync::Arc::clone(&focus_runtime)),
+    );
     let per_app = api.per_app_state();
     spawn_focus_task(
         root.clone(),
@@ -335,20 +340,101 @@ async fn run() -> anyhow::Result<()> {
         std::sync::Arc::clone(&focus_runtime),
     );
 
+    // Device states (ticket #19): the present Devices with their live/offline
+    // state and battery — the tray's battery line and the UI's offline badge.
+    // A low-frequency scan (the Devices sleep most of the time; a state
+    // change that matters — a switch, a hot-plug — is covered by the
+    // Activation triggers, this only feeds the observables).
+    let api_for_devices = std::sync::Arc::clone(&api);
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(30));
+        loop {
+            tick.tick().await;
+            let devices = match hidra_core::detection::transport::devices().await {
+                Ok(reports) => reports
+                    .into_iter()
+                    .map(|r| hidra_core::db::DeviceInfo {
+                        kind: r.kind.to_string(),
+                        serial: r.serial,
+                        online: r.protocol.is_some(),
+                        battery: r.battery,
+                    })
+                    .collect(),
+                // No hidraw (CI / container): no Devices, not an error.
+                Err(_) => Vec::new(),
+            };
+            let changed = devices != api_for_devices.devices_snapshot();
+            api_for_devices.set_devices(devices);
+            if changed {
+                eprintln!("hidra-core: device states refreshed (tray / UI follow)");
+            }
+        }
+    });
+
     // Claim `BUS_NAME` and serve the interface. Under `Type=dbus` this does
     // not return until the name is owned — the unit's "started" point.
-    let conn = db::serve(api, address_opt().as_deref()).await?;
+    let conn = db::serve(api.clone_api(), address_opt().as_deref()).await?;
+    api.attach_connection(&conn);
     hidra_core::watchdog::notify_ready();
     eprintln!(
         "hidra-core: serving {INTERFACE} at {OBJECT_PATH} on bus name {BUS_NAME} (config root {root_display})",
     );
 
-    // Keep the process alive and, under systemd, answer the watchdog.
-    hidra_core::watchdog::watchdog_loop().await;
+    // The Core-side tray (ticket #19): permanent, survives UI close (the
+    // Core owns it). Degrades to a logged no-op where no StatusNotifier host
+    // exists (headless container) — the Core keeps running either way.
+    #[cfg(feature = "tray")]
+    spawn_tray_task(std::sync::Arc::clone(&api));
+
+    // Keep the process alive and, under systemd, answer the watchdog — or
+    // exit cleanly when the tray's / the UI's "Quit" fires (ticket #19).
+    let quit = api.quit_flag();
+    loop {
+        tokio::select! {
+            _ = hidra_core::watchdog::watchdog_signal() => break,
+            _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {
+                if quit.load(std::sync::atomic::Ordering::SeqCst) {
+                    eprintln!("hidra-core: quit requested (tray / UI) — shutting down");
+                    break;
+                }
+            }
+        }
+    }
 
     eprintln!("hidra-core: shutting down");
     drop(conn);
     Ok(())
+}
+
+/// The Core-side tray task (ticket #19): spawn the StatusNotifierItem and
+/// keep its menu fresh (Profiles + batteries + conflicts) on a low-frequency
+/// re-snapshot. Degrades silently where no StatusNotifier host exists.
+#[cfg(feature = "tray")]
+fn spawn_tray_task(api: std::sync::Arc<CoreApi>) {
+    tokio::spawn(async move {
+        let tray = hidra_core::tray::CoreTray::new(std::sync::Arc::clone(&api));
+        // Seed the first snapshot before the service starts.
+        tray.refresh(hidra_core::tray::snapshot(&api).await);
+        let Some(handle) = tray.spawn().await else {
+            return; // degraded: no StatusNotifier host — the Core keeps running
+        };
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(10));
+        loop {
+            tick.tick().await;
+            let state = hidra_core::tray::snapshot(&api).await;
+            // Awaited: the update round-trip is what makes the menu re-render
+            // (a dropped future would never notify the service).
+            if handle
+                .update(move |t: &mut hidra_core::tray::CoreTray| {
+                    t.refresh(state);
+                })
+                .await
+                .is_none()
+            {
+                break; // the tray service went away
+            }
+        }
+    });
 }
 
 /// The daemon's focus wiring (ticket #18, ADR-0003): the first-launch

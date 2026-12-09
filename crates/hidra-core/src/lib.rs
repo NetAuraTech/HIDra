@@ -29,4 +29,6 @@ pub mod focus;
 pub mod input;
 pub mod profiles;
 pub mod remap;
+#[cfg(feature = "tray")]
+pub mod tray;
 pub mod watchdog;

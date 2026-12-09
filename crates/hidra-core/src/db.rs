@@ -152,7 +152,7 @@ pub struct CoreApi {
 #[interface(name = "net.netauratech.hidra1")]
 impl CoreApi {
     /// List every Profile in the Config store, flagged default/active.
-    async fn list_profiles(&self) -> Result<Vec<ProfileInfo>, CoreError> {
+    pub async fn list_profiles(&self) -> Result<Vec<ProfileInfo>, CoreError> {
         let (global, profiles) = {
             let store = self.store.lock().unwrap();
             let global = store.load_global().map_err(CoreError::from_store)?;
@@ -172,7 +172,7 @@ impl CoreApi {
     }
 
     /// The id of the active Profile.
-    async fn get_active_profile(&self) -> Result<String, CoreError> {
+    pub async fn get_active_profile(&self) -> Result<String, CoreError> {
         let global = {
             let store = self.store.lock().unwrap();
             store.load_global().map_err(CoreError::from_store)?
@@ -211,7 +211,7 @@ impl CoreApi {
 
     /// The competing HID++ managers currently running (spec §5: the UI shows
     /// a dismissible conflict banner). A `/proc` scan — no root, no hardware.
-    async fn get_conflicts(&self) -> Result<Vec<ConflictInfo>, CoreError> {
+    pub async fn get_conflicts(&self) -> Result<Vec<ConflictInfo>, CoreError> {
         use crate::detection::managers::{ProcList, active_managers};
         Ok(active_managers(&mut ProcList)
             .into_iter()
@@ -301,7 +301,7 @@ impl CoreApi {
     /// immediately** to the present Devices (the central rule — no Apply
     /// button). Emits `ActiveProfileChanged` so the Profiles tab / tray
     /// follow the switch.
-    async fn set_active_profile(&self, id: &str) -> Result<(), CoreError> {
+    pub async fn set_active_profile(&self, id: &str) -> Result<(), CoreError> {
         let manager = self.manager();
         let profile = manager.set_active(id).map_err(CoreError::from_store)?;
         *self.active.lock().unwrap() = Some(profile.id.clone());
@@ -397,6 +397,14 @@ impl CoreApi {
         *self.devices.lock().unwrap() = devices;
     }
 
+    /// The present-Device states snapshot (the tray's refresh path reads it
+    /// synchronously; the D-Bus surface reports the same data through
+    /// `ListDevices`).
+    #[must_use]
+    pub fn devices_snapshot(&self) -> Vec<DeviceInfo> {
+        self.devices.lock().unwrap().clone()
+    }
+
     /// Attach the connection the interface is served on (ticket #19): the
     /// plain methods emit `ActiveProfileChanged` / `DevicesChanged` through
     /// the object server's emitter, which needs the connection. The daemon
@@ -404,6 +412,25 @@ impl CoreApi {
     /// by value, so the wiring happens here, not inside `serve`).
     pub fn attach_connection(&self, conn: &zbus::Connection) {
         *self.connection.lock().unwrap() = Some(conn.clone());
+    }
+
+    /// A cheap clone of the API for the daemon: the shared state (focus,
+    /// per-app, devices, runtime, quit flag, connection) moves with it, so
+    /// the served interface and the daemon's handle stay coherent (the
+    /// store is re-opened per call — the Config store is the source of
+    /// truth, ADR-0004).
+    #[must_use]
+    pub fn clone_api(&self) -> Self {
+        Self {
+            store: Mutex::new(self.store.lock().unwrap().clone()),
+            active: Mutex::new(self.active.lock().unwrap().clone()),
+            focus: Arc::clone(&self.focus),
+            per_app: Arc::clone(&self.per_app),
+            devices: Mutex::new(self.devices.lock().unwrap().clone()),
+            runtime: self.runtime.clone(),
+            quit: Arc::clone(&self.quit),
+            connection: Mutex::new(self.connection.lock().unwrap().clone()),
+        }
     }
 
     /// Build the API over a Config store rooted at `root` **and** a shared

@@ -1496,6 +1496,7 @@ dependencies = [
  "hidra-ext",
  "hidra-hidpp",
  "hidra-ui",
+ "ksni",
  "libc",
  "openlogi-hidpp",
  "serde",
@@ -2076,6 +2077,7 @@ dependencies = [
  "pastey",
  "serde",
  "task-local",
+ "tokio",
  "zbus 5.19.0",
 ]
 
@@ -4931,6 +4933,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_repr",
+ "tokio",
  "tracing",
  "uds_windows",
  "uuid",
