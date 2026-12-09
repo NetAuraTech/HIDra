@@ -25,6 +25,13 @@
 //!   is undeletable; activating pushes the Profile to the present Devices).
 //! - `SetProfileBindings` — the Binding editor's save (multi-app,
 //!   case-insensitive; wildcards refused).
+//! - G502 X tab (ticket #20): `GetG502State` / `GetOnboardState` (the tab's
+//!   reads) and `SetDpi` / `SetPollingRate` / `SetHiresWheel` /
+//!   `SetButtonMapping` / `ClearButtonMapping` / `SetStandardMapping` /
+//!   `ClearStandardMapping` / `AddMacro` / `DeleteMacro` / `SetMacroSteps` —
+//!   each edit persists through the Config store; the device-facing ones push
+//!   immediately and surface a failed push as a D-Bus error (the UI's toast),
+//!   the write landing in the runtime's history either way.
 //!
 //! Signals: `ActiveProfileChanged` (the Profiles tab / tray follow the
 //! switch), `DevicesChanged` (the battery line + offline badge follow the
@@ -116,6 +123,94 @@ pub struct BindingInfo {
     /// The WM_CLASS identities that trigger the Profile (multi-app,
     /// case-insensitive; no wildcards in v1).
     pub app_ids: Vec<String>,
+}
+
+/// One remap-table row as the G502 X tab reads it (ticket #20): an input
+/// (a standard button's evdev code, or a Button-Spy slot) bound to an action.
+/// Mirrors `hidra_ui::ButtonMapping`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, zbus::Type)]
+pub struct ButtonMapping {
+    /// The input: a standard button's evdev code (`g502_x.mappings`) or a
+    /// Button-Spy slot number (`g502_x.firmware_map`, 1..=16).
+    pub input: u16,
+    /// The action kind: `"key"` / `"click"` / `"macro"` / `"none"`.
+    pub kind: String,
+    /// The action's argument: the key name or evdev code (`key` / `click`),
+    /// the Macro id (`macro`), or `""` (`none`).
+    pub arg: String,
+}
+
+/// One entry of the learned Button-Spy slot map (ticket #20): the guided
+/// discovery's `slot → evdev button code` pair. Mirrors `hidra_ui::SlotEntry`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, zbus::Type)]
+pub struct SlotEntry {
+    /// The Button-Spy slot number (1-based).
+    pub slot: u16,
+    /// The evdev button code the slot is (learned by `hidra discover`).
+    pub button: u16,
+}
+
+/// One Macro step as the G502 X tab's editor reads/writes it. Mirrors
+/// `hidra_ui::MacroStep`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, zbus::Type)]
+pub struct MacroStep {
+    /// `"press"` or `"release"`.
+    pub kind: String,
+    /// The key/button code (evdev `EV_KEY`).
+    pub code: u16,
+    /// Delay before this step, in milliseconds.
+    pub delay_ms: u32,
+}
+
+/// One Macro of the active Profile (ticket #20 — Macros belong to the Profile).
+/// Mirrors `hidra_ui::MacroInfo`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, zbus::Type)]
+pub struct MacroInfo {
+    /// The Macro's id (the store key; a Mapping references it).
+    pub id: String,
+    /// The ordered steps (press/release + delay).
+    pub steps: Vec<MacroStep>,
+}
+
+/// The G502 X tab's read state (ticket #20): the active Profile's stored
+/// G502 X configuration. Mirrors `hidra_ui::G502State`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, zbus::Type)]
+pub struct G502State {
+    /// The stored DPI (feature `0x2201`, 400..=25600).
+    pub dpi: u16,
+    /// The stored polling rate in ms (feature `0x8060`, 1..=8).
+    pub report_rate_ms: u8,
+    /// Whether the HiRes wheel ("smooth" scrolling) is engaged.
+    pub hires_wheel: bool,
+    /// The standard-button remaps (host-side capture table).
+    pub standard: Vec<ButtonMapping>,
+    /// The firmware-button remaps (Button-Spy slots).
+    pub firmware: Vec<ButtonMapping>,
+    /// The learned Button-Spy slot map (empty until `hidra discover` ran).
+    pub slot_map: Vec<SlotEntry>,
+    /// The active Profile's Macros.
+    pub macros: Vec<MacroInfo>,
+}
+
+/// One on-board profile as the read-only panel reads it (ticket #20).
+/// Mirrors `hidra_ui::OnboardProfile`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, zbus::Type)]
+pub struct OnboardProfile {
+    /// The profile's name on the device.
+    pub name: String,
+    /// Whether this is the device's active on-board profile.
+    pub active: bool,
+}
+
+/// The on-board profiles panel's read state (ticket #20). Read-only in v1
+/// ("writable in v1.1"); the mode is Core-managed, never user-toggled.
+/// Mirrors `hidra_ui::OnboardState`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, zbus::Type)]
+pub struct OnboardState {
+    /// `"onboard"` / `"host"` / `"unknown"` (no Device wired or unreadable).
+    pub mode: String,
+    /// The device's on-board profile list (empty when unreadable).
+    pub profiles: Vec<OnboardProfile>,
 }
 
 /// The Core's D-Bus API state: the Config store plus the runtime active
@@ -324,6 +419,257 @@ impl CoreApi {
         manager
             .set_bindings(profile_id, &app_ids)
             .map_err(CoreError::from_store)?;
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------
+    // G502 X tab (ticket #20): the reads + the immediate-push edits.
+    // Every device-facing edit persists through the Config store first (the
+    // source of truth, ADR-0004) and then pushes through the shared runtime;
+    // a failed push comes back as a `Device` error (the UI's toast) and lands
+    // in the runtime's write history either way.
+    // ------------------------------------------------------------------
+
+    /// The active Profile's stored G502 X configuration — the tab's read
+    /// state (DPI, polling rate, HiRes wheel, both remap tables, the learned
+    /// slot map, the Profile's Macros).
+    pub async fn get_g502_state(&self) -> Result<G502State, CoreError> {
+        let manager = self.manager();
+        let profile = manager.active().map_err(CoreError::from_store)?;
+        Ok(g502_state_of(&profile))
+    }
+
+    /// The device's on-board state for the read-only panel (ticket #20): the
+    /// mode (`onboard` / `host` / `unknown`) and the on-board profile list.
+    /// Read from the present G502 X Device through the Activation runtime —
+    /// `unknown` + an empty list when no Device is wired (the production
+    /// daemon's runtime has no Devices yet; the real on-board read lands with
+    /// the hardware validation, T13). The mode is Core-managed, never
+    /// user-toggled; writing on-board profiles is v1.1.
+    pub async fn get_onboard_state(&self) -> Result<OnboardState, CoreError> {
+        let unknown = || OnboardState {
+            mode: "unknown".to_string(),
+            profiles: Vec::new(),
+        };
+        let Some(runtime) = self.runtime.clone() else {
+            return Ok(unknown());
+        };
+        let mut rt = runtime.lock().unwrap();
+        let Some(g502) = rt
+            .devices_mut()
+            .iter_mut()
+            .find(|d| d.kind() == crate::device::DeviceKind::G502X)
+        else {
+            return Ok(unknown());
+        };
+        use crate::remap::spy::{FEATURE_ONBOARD_PROFILES, MODE_HOST, MODE_ONBOARD};
+        // The mode cell (0x8100 fn 0x00 info): 1 = On-Board, 2 = Host.
+        let mode = match g502.read(FEATURE_ONBOARD_PROFILES, 0x00) {
+            Ok(bytes) if !bytes.is_empty() => match bytes[0] {
+                MODE_ONBOARD => "onboard",
+                MODE_HOST => "host",
+                _ => "unknown",
+            },
+            _ => "unknown",
+        };
+        // The on-board profile list (0x8100 fn 0x50): the fixture encoding
+        // documented on `hidra_core::device::fake::decode_onboard_profiles`.
+        let profiles = match g502.read(FEATURE_ONBOARD_PROFILES, 0x50) {
+            Ok(bytes) => crate::device::fake::decode_onboard_profiles(&bytes)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(name, active)| OnboardProfile { name, active })
+                .collect(),
+            Err(_) => Vec::new(),
+        };
+        Ok(OnboardState {
+            mode: mode.to_string(),
+            profiles,
+        })
+    }
+
+    /// Set the mouse DPI (ticket #20): validated against the ADJUSTABLE DPI
+    /// range (400..=25600), persisted in the active Profile, and pushed
+    /// immediately — the re-read confirms the device value changed.
+    pub async fn set_dpi(&self, dpi: u16) -> Result<(), CoreError> {
+        let dpi = crate::detection::validate_dpi(u32::from(dpi)).map_err(CoreError::Config)?;
+        self.edit_active_g502(|g| {
+            g.dpi = dpi;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Set the polling rate (feature `0x8060`, 1..=8 ms — the 125/250/500/
+    /// 1000 Hz options), persisted and pushed immediately.
+    pub async fn set_polling_rate(&self, ms: u8) -> Result<(), CoreError> {
+        if !(1..=8).contains(&ms) {
+            return Err(CoreError::Config(format!(
+                "report rate {ms} ms is outside the supported 1..=8 ms"
+            )));
+        }
+        self.edit_active_g502(|g| {
+            g.report_rate = ms;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Toggle the HiRes wheel ("smooth" scrolling, feature `0x2121`),
+    /// persisted and pushed immediately.
+    pub async fn set_hires_wheel(&self, on: bool) -> Result<(), CoreError> {
+        self.edit_active_g502(|g| {
+            g.hires_wheel = on;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Bind a firmware button (Button-Spy slot `1..=16`) to an action
+    /// (ticket #20): persisted in the active Profile's firmware map and pushed
+    /// immediately — the standing re-arm writes the complete, factory-filled
+    /// spy mapping (the binding-gated push, `crate::remap::rearm`).
+    pub async fn set_button_mapping(
+        &self,
+        slot: u16,
+        kind: &str,
+        arg: &str,
+    ) -> Result<(), CoreError> {
+        if !(1..=crate::remap::spy::MAX_BUTTONS).contains(&slot) {
+            return Err(CoreError::Config(format!(
+                "Button-Spy slot {slot} is out of range (1..={})",
+                crate::remap::spy::MAX_BUTTONS
+            )));
+        }
+        let action = parse_mapping_action(kind, arg)?;
+        self.edit_active_g502(move |g| {
+            let _ = crate::remap::spy::apply_button_mapping(g, slot, action);
+            Ok(())
+        })
+        .await
+    }
+
+    /// Remove a firmware button's binding (the slot falls back to its factory
+    /// button on the next re-arm push), persisted and pushed immediately.
+    pub async fn clear_button_mapping(&self, slot: u16) -> Result<(), CoreError> {
+        self.edit_active_g502(move |g| {
+            g.firmware_map
+                .retain(|m| m.input != crate::config::MappingInput::Button(slot));
+            Ok(())
+        })
+        .await
+    }
+
+    /// Bind a standard button (an evdev button code, e.g. `275` for the side
+    /// button) to an action in the active Profile's host-side capture table
+    /// (ticket #20). Not device-facing: the `hidra capture` engine picks the
+    /// table up at its next start (the same contract as the CLI's
+    /// `mapping set`), so the edit only persists.
+    pub async fn set_standard_mapping(
+        &self,
+        button: u16,
+        kind: &str,
+        arg: &str,
+    ) -> Result<(), CoreError> {
+        let action = parse_mapping_action(kind, arg)?;
+        self.edit_active_profile(move |p| {
+            p.g502_x.mappings.retain(|m| {
+                m.input != crate::config::MappingInput::Button(button)
+            });
+            p.g502_x.mappings.push(crate::config::Mapping {
+                input: crate::config::MappingInput::Button(button),
+                action,
+            });
+            Ok(())
+        })
+        .await?;
+        Ok(())
+    }
+
+    /// Remove a standard button's binding from the host-side capture table
+    /// (not device-facing — persists only).
+    pub async fn clear_standard_mapping(&self, button: u16) -> Result<(), CoreError> {
+        self.edit_active_profile(move |p| {
+            p.g502_x.mappings.retain(|m| {
+                m.input != crate::config::MappingInput::Button(button)
+            });
+            Ok(())
+        })
+        .await?;
+        Ok(())
+    }
+
+    /// Create an empty Macro in the active Profile (Macros belong to the
+    /// Profile, ticket #20): the id is a slug of `name`, made unique. Returns
+    /// the id. Not device-facing (persists only).
+    pub async fn add_macro(&self, name: &str) -> Result<String, CoreError> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(CoreError::Config("Macro name is empty".into()));
+        }
+        let manager = self.manager();
+        let mut profile = manager.active().map_err(CoreError::from_store)?;
+        let base = crate::profiles::manage::slug(name);
+        let mut id = base.clone();
+        let mut n = 2;
+        while profile.macros.contains_key(&id) {
+            id = format!("{base}-{n}");
+            n += 1;
+        }
+        profile
+            .macros
+            .insert(id.clone(), crate::config::Macro { actions: Vec::new() });
+        manager
+            .store()
+            .save_profile(&profile)
+            .map_err(CoreError::from_store)?;
+        Ok(id)
+    }
+
+    /// Delete a Macro from the active Profile (not device-facing; a Mapping
+    /// still referencing it resolves to nothing until rebound).
+    pub async fn delete_macro(&self, id: &str) -> Result<(), CoreError> {
+        let id = id.to_string();
+        self.edit_active_profile(move |p| {
+            p.macros.remove(&id);
+            Ok(())
+        })
+        .await?;
+        Ok(())
+    }
+
+    /// Replace a Macro's ordered steps (the editor's add / remove / reorder
+    /// all land here as the full list), persisted (not device-facing). The id
+    /// must exist in the active Profile.
+    pub async fn set_macro_steps(&self, id: &str, steps: Vec<MacroStep>) -> Result<(), CoreError> {
+        let mut actions = Vec::with_capacity(steps.len());
+        for s in &steps {
+            let kind = match s.kind.as_str() {
+                "press" => crate::config::MacroActionKind::Press,
+                "release" => crate::config::MacroActionKind::Release,
+                other => {
+                    return Err(CoreError::Config(format!(
+                        "unknown Macro step kind {other:?} (use `press` or `release`)"
+                    )));
+                }
+            };
+            actions.push(crate::config::MacroAction {
+                kind,
+                code: s.code,
+                delay_ms: s.delay_ms,
+            });
+        }
+        let id = id.to_string();
+        self.edit_active_profile(move |p| {
+            let Some(macro_) = p.macros.get_mut(&id) else {
+                return Err(CoreError::Config(format!(
+                    "no Macro {id:?} in the active Profile"
+                )));
+            };
+            macro_.actions = actions;
+            Ok(())
+        })
+        .await?;
         Ok(())
     }
 
@@ -560,6 +906,75 @@ impl CoreApi {
         Ok(())
     }
 
+    /// The immediate push of one G502 X edit (ticket #20): like [`Self::push_profile`]
+    /// but a failed push comes back as a `Device` error — the UI's non-intrusive
+    /// toast — while the edit itself is already persisted (the next Activation
+    /// retries it; the write history carries the failure).
+    async fn push_profile_strict(&self, id: &str) -> Result<(), CoreError> {
+        let Some(runtime) = self.runtime.clone() else {
+            return Ok(()); // no Devices wired (tests / headless): nothing to push
+        };
+        let profile = {
+            let manager = self.manager();
+            manager
+                .set_active(id)
+                .map_err(|e| CoreError::Device(e.to_string()))?
+        };
+        let outcome = {
+            let mut rt = runtime.lock().unwrap();
+            rt.push_profile_now(&profile)
+        };
+        if outcome.failures.is_empty() {
+            return Ok(());
+        }
+        let detail = outcome
+            .failures
+            .iter()
+            .map(|f| {
+                let reason = match &f.outcome {
+                    crate::profiles::Outcome::Ok => "ok".to_string(),
+                    crate::profiles::Outcome::Failed(m) => m.clone(),
+                };
+                format!("{:?} {:#06x}: {reason}", f.kind, f.feature)
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        Err(CoreError::Device(format!(
+            "push did not reach the device ({detail}) — retried on the next change"
+        )))
+    }
+
+    /// Edit the active Profile's G502 X configuration, persist it, and push
+    /// immediately (ticket #20's device-facing edits): the edit lands in the
+    /// Config store first (the source of truth), then the push runs; a failed
+    /// push surfaces as a `Device` error (the toast) without undoing the edit.
+    async fn edit_active_g502(
+        &self,
+        f: impl FnOnce(&mut crate::config::G502XConfig) -> Result<(), CoreError>,
+    ) -> Result<(), CoreError> {
+        let id = self
+            .edit_active_profile(move |p| f(&mut p.g502_x))
+            .await?;
+        self.push_profile_strict(&id).await
+    }
+
+    /// Edit the active Profile and persist it (no push — the host-side edits:
+    /// the standard-button capture table and the Macros; the `hidra capture`
+    /// engine picks the table up at its next start). Returns the Profile id.
+    async fn edit_active_profile(
+        &self,
+        f: impl FnOnce(&mut crate::config::Profile) -> Result<(), CoreError>,
+    ) -> Result<String, CoreError> {
+        let manager = self.manager();
+        let mut profile = manager.active().map_err(CoreError::from_store)?;
+        f(&mut profile)?;
+        manager
+            .store()
+            .save_profile(&profile)
+            .map_err(CoreError::from_store)?;
+        Ok(profile.id)
+    }
+
     /// Emit `ActiveProfileChanged` (best-effort: a UI that is not listening
     /// must never fail the edit that caused the switch). Emitted through the
     /// object server's own `SignalEmitter` for the interface's path
@@ -630,6 +1045,99 @@ pub async fn serve(api: CoreApi, address: Option<&str>) -> zbus::Result<zbus::Co
     Ok(conn)
 }
 
+/// The G502 X tab's read state from one Profile (ticket #20): the stored
+/// values + both remap tables + the learned slot map + the Profile's Macros,
+/// in stable (sorted) order for the UI.
+fn g502_state_of(profile: &crate::config::Profile) -> G502State {
+    use crate::config::{Mapping, MappingAction, MappingInput};
+    let mapping_row = |m: &Mapping| {
+        let input = match m.input {
+            MappingInput::Key(code) | MappingInput::Button(code) => code,
+        };
+        let (kind, arg) = match &m.action {
+            MappingAction::Key { code } => ("key", code.to_string()),
+            MappingAction::Click { button } => ("click", button.to_string()),
+            MappingAction::Macro { id } => ("macro", id.clone()),
+            MappingAction::None => ("none", String::new()),
+        };
+        ButtonMapping {
+            input,
+            kind: kind.to_string(),
+            arg,
+        }
+    };
+    let mut standard: Vec<ButtonMapping> = profile.g502_x.mappings.iter().map(mapping_row).collect();
+    standard.sort_by_key(|m| m.input);
+    let mut firmware: Vec<ButtonMapping> =
+        profile.g502_x.firmware_map.iter().map(mapping_row).collect();
+    firmware.sort_by_key(|m| m.input);
+    let mut slot_map: Vec<SlotEntry> = profile
+        .g502_x
+        .slot_map
+        .iter()
+        .map(|(&slot, &button)| SlotEntry { slot, button })
+        .collect();
+    slot_map.sort_by_key(|e| e.slot);
+    let mut macros: Vec<MacroInfo> = profile
+        .macros
+        .iter()
+        .map(|(id, m)| MacroInfo {
+            id: id.clone(),
+            steps: m
+                .actions
+                .iter()
+                .map(|a| MacroStep {
+                    kind: match a.kind {
+                        crate::config::MacroActionKind::Press => "press",
+                        crate::config::MacroActionKind::Release => "release",
+                    }
+                    .to_string(),
+                    code: a.code,
+                    delay_ms: a.delay_ms,
+                })
+                .collect(),
+        })
+        .collect();
+    macros.sort_by(|a, b| a.id.cmp(&b.id));
+    G502State {
+        dpi: profile.g502_x.dpi,
+        report_rate_ms: profile.g502_x.report_rate,
+        hires_wheel: profile.g502_x.hires_wheel,
+        standard,
+        firmware,
+        slot_map,
+        macros,
+    }
+}
+
+/// Parse a `(kind, arg)` action pair (the D-Bus surface's spelling of the CLI
+///'s `parse_action` grammar — the same code table, `crate::config::parse`).
+fn parse_mapping_action(kind: &str, arg: &str) -> Result<crate::config::MappingAction, CoreError> {
+    use crate::config::MappingAction;
+    match kind {
+        "key" => Ok(MappingAction::Key {
+            code: crate::config::parse::parse_key(arg)
+                .map_err(|e| CoreError::Config(e.to_string()))?,
+        }),
+        "click" => Ok(MappingAction::Click {
+            button: crate::config::parse::parse_key(arg)
+                .map_err(|e| CoreError::Config(e.to_string()))?,
+        }),
+        "macro" => {
+            if arg.is_empty() {
+                return Err(CoreError::Config("macro action needs a Macro id".into()));
+            }
+            Ok(MappingAction::Macro {
+                id: arg.to_string(),
+            })
+        }
+        "none" => Ok(MappingAction::None),
+        other => Err(CoreError::Config(format!(
+            "unknown action kind {other:?} (use `key`, `click`, `macro`, or `none`)"
+        ))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -687,5 +1195,176 @@ mod tests {
     fn store_error_becomes_a_dbus_error() {
         let err = CoreError::from_store(crate::config::StoreError::NotFound("x".into()));
         assert!(matches!(err, CoreError::Config(_)));
+    }
+
+    #[tokio::test]
+    async fn g502_state_reflects_the_active_profile() {
+        // The tab's read state comes from the active Profile's stored values
+        // (the Config store is the source of truth, ADR-0004).
+        let root = tmp_root("g502state");
+        let api = CoreApi::new(&root);
+        let state = api.get_g502_state().await.unwrap();
+        assert_eq!(state.dpi, 850);
+        assert_eq!(state.report_rate_ms, 1);
+        assert!(!state.hires_wheel, "the default Profile scrolls normally");
+        assert!(state.standard.is_empty());
+        assert!(state.firmware.is_empty());
+        assert!(state.slot_map.is_empty(), "no discovery has run");
+        assert!(state.macros.is_empty());
+
+        // Edit the active Profile's G502 X values + add a Macro; the read
+        // state follows (sorted, stable).
+        {
+            let store = api.store.lock().unwrap();
+            let mut p = store.load_profile("default").unwrap();
+            p.g502_x.dpi = 3200;
+            p.g502_x.report_rate = 2;
+            p.g502_x.hires_wheel = true;
+            p.g502_x.mappings.push(crate::config::Mapping {
+                input: crate::config::MappingInput::Button(275),
+                action: crate::config::MappingAction::Key { code: 30 },
+            });
+            p.g502_x.slot_map.insert(5, 275);
+            p.macros.insert(
+                "spam".into(),
+                crate::config::Macro {
+                    actions: vec![crate::config::MacroAction {
+                        kind: crate::config::MacroActionKind::Press,
+                        code: 30,
+                        delay_ms: 0,
+                    }],
+                },
+            );
+            store.save_profile(&p).unwrap();
+        }
+        let state = api.get_g502_state().await.unwrap();
+        assert_eq!(state.dpi, 3200);
+        assert_eq!(state.report_rate_ms, 2);
+        assert!(state.hires_wheel);
+        assert_eq!(state.standard.len(), 1);
+        assert_eq!(state.standard[0].kind, "key");
+        assert_eq!(state.standard[0].arg, "30");
+        assert_eq!(state.slot_map, vec![SlotEntry { slot: 5, button: 275 }]);
+        assert_eq!(state.macros.len(), 1);
+        assert_eq!(state.macros[0].id, "spam");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn g502_edits_persist_and_validate() {
+        // The edit side: each edit persists through the Config store; the
+        // validation refusals come back as Config errors. No runtime is wired
+        // here, so the device-facing push is a no-op (the integration test
+        // proves the push over a real bus with a fake Device).
+        let root = tmp_root("g502edits");
+        let api = CoreApi::new(&root);
+
+        api.set_dpi(3200).await.unwrap();
+        api.set_polling_rate(4).await.unwrap();
+        api.set_hires_wheel(true).await.unwrap();
+        {
+            let store = api.store.lock().unwrap();
+            let p = store.load_profile("default").unwrap();
+            assert_eq!(p.g502_x.dpi, 3200);
+            assert_eq!(p.g502_x.report_rate, 4);
+            assert!(p.g502_x.hires_wheel);
+        }
+        // Out-of-range values are refused before anything is written.
+        assert!(matches!(api.set_dpi(300).await, Err(CoreError::Config(_))));
+        assert!(matches!(
+            api.set_polling_rate(9).await,
+            Err(CoreError::Config(_))
+        ));
+        {
+            let store = api.store.lock().unwrap();
+            let p = store.load_profile("default").unwrap();
+            assert_eq!(p.g502_x.dpi, 3200, "the refused edit changed nothing");
+            assert_eq!(p.g502_x.report_rate, 4);
+        }
+
+        // Macros: create → id, steps → persisted, delete → gone.
+        let id = api.add_macro("  Combo!  ").await.unwrap();
+        assert_eq!(id, "combo", "the id is the trimmed name's slug");
+        api.set_macro_steps(
+            &id,
+            vec![
+                MacroStep { kind: "press".into(), code: 30, delay_ms: 0 },
+                MacroStep { kind: "release".into(), code: 30, delay_ms: 80 },
+            ],
+        )
+        .await
+        .unwrap();
+        let state = api.get_g502_state().await.unwrap();
+        assert_eq!(state.macros.len(), 1);
+        assert_eq!(state.macros[0].steps.len(), 2);
+        assert_eq!(state.macros[0].steps[1].delay_ms, 80);
+        // An unknown step kind / unknown Macro id is refused.
+        assert!(matches!(
+            api.set_macro_steps(&id, vec![MacroStep { kind: "hold".into(), code: 1, delay_ms: 0 }])
+                .await,
+            Err(CoreError::Config(_))
+        ));
+        assert!(matches!(
+            api.set_macro_steps("nope", vec![]).await,
+            Err(CoreError::Config(_))
+        ));
+        api.delete_macro(&id).await.unwrap();
+        assert!(api.get_g502_state().await.unwrap().macros.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn standard_and_firmware_mappings_persist() {
+        // The remap tables: a set replaces the input's previous binding (the
+        // CLI `mapping set` / `button set` pattern), a clear removes it.
+        let root = tmp_root("mappings");
+        let api = CoreApi::new(&root);
+
+        api.set_standard_mapping(275, "key", "30").await.unwrap();
+        api.set_standard_mapping(276, "click", "272").await.unwrap();
+        // Re-setting the same button replaces (not stacks).
+        api.set_standard_mapping(275, "macro", "spam").await.unwrap();
+        let state = api.get_g502_state().await.unwrap();
+        assert_eq!(state.standard.len(), 2);
+        let back = state.standard.iter().find(|m| m.input == 275).unwrap();
+        assert_eq!(back.kind, "macro");
+        assert_eq!(back.arg, "spam");
+        api.clear_standard_mapping(275).await.unwrap();
+        assert_eq!(api.get_g502_state().await.unwrap().standard.len(), 1);
+
+        // Firmware buttons: slot range is validated; the binding rides the
+        // firmware map (the standing re-arm pushes it — integration test).
+        assert!(matches!(
+            api.set_button_mapping(0, "none", "").await,
+            Err(CoreError::Config(_))
+        ));
+        assert!(matches!(
+            api.set_button_mapping(17, "none", "").await,
+            Err(CoreError::Config(_))
+        ));
+        assert!(matches!(
+            api.set_button_mapping(5, "hold", "").await,
+            Err(CoreError::Config(_))
+        ));
+        api.set_button_mapping(5, "key", "48").await.unwrap();
+        let state = api.get_g502_state().await.unwrap();
+        assert_eq!(state.firmware.len(), 1);
+        assert_eq!(state.firmware[0].input, 5);
+        assert_eq!(state.firmware[0].kind, "key");
+        api.clear_button_mapping(5).await.unwrap();
+        assert!(api.get_g502_state().await.unwrap().firmware.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn onboard_state_degrades_without_a_device() {
+        // No runtime wired (the production daemon's shape today): the panel
+        // reports "unknown" + an empty list — it degrades, never crashes.
+        let root = tmp_root("onboard");
+        let api = CoreApi::new(&root);
+        let state = api.get_onboard_state().await.unwrap();
+        assert_eq!(state.mode, "unknown");
+        assert!(state.profiles.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
