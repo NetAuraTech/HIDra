@@ -120,6 +120,133 @@ async fn set_profile_bindings(
         .map_err(fmt_err("set_profile_bindings"))
 }
 
+// ---------------------------------------------------------------- G502 X tab
+
+// Ticket #20: the G502 X tab's edits are one-liners over the typed proxy,
+// exactly like the Profiles-tab lifecycle above — the Core persists and
+// pushes (ADR-0004). A failed push surfaces as an error string the frontend
+// turns into a toast (spec §6: nothing crashes, nothing is silent).
+
+/// DPI edit (400..=25600, validated by the Core): persisted + pushed, the
+/// re-read confirms the device value changed.
+#[tauri::command]
+async fn set_dpi(client: tauri::State<'_, CoreClient>, dpi: u16) -> Result<(), String> {
+    let proxy = client.proxy().await.map_err(fmt_err("set_dpi"))?;
+    proxy.set_dpi(dpi).await.map_err(fmt_err("set_dpi"))
+}
+
+/// Polling-rate edit (1..=8 ms — the 125/250/500/1000 Hz options).
+#[tauri::command]
+async fn set_polling_rate(
+    client: tauri::State<'_, CoreClient>,
+    ms: u8,
+) -> Result<(), String> {
+    let proxy = client.proxy().await.map_err(fmt_err("set_polling_rate"))?;
+    proxy
+        .set_polling_rate(ms)
+        .await
+        .map_err(fmt_err("set_polling_rate"))
+}
+
+/// HiRes-wheel toggle ("smooth" scrolling).
+#[tauri::command]
+async fn set_hires_wheel(
+    client: tauri::State<'_, CoreClient>,
+    on: bool,
+) -> Result<(), String> {
+    let proxy = client.proxy().await.map_err(fmt_err("set_hires_wheel"))?;
+    proxy
+        .set_hires_wheel(on)
+        .await
+        .map_err(fmt_err("set_hires_wheel"))
+}
+
+/// Firmware-button binding (Button-Spy slot 1..=16 → action).
+#[tauri::command]
+async fn set_button_mapping(
+    client: tauri::State<'_, CoreClient>,
+    slot: u16,
+    kind: String,
+    arg: String,
+) -> Result<(), String> {
+    let proxy = client.proxy().await.map_err(fmt_err("set_button_mapping"))?;
+    proxy
+        .set_button_mapping(slot, &kind, &arg)
+        .await
+        .map_err(fmt_err("set_button_mapping"))
+}
+
+/// Remove a firmware button's binding (falls back to its factory button).
+#[tauri::command]
+async fn clear_button_mapping(
+    client: tauri::State<'_, CoreClient>,
+    slot: u16,
+) -> Result<(), String> {
+    let proxy = client.proxy().await.map_err(fmt_err("clear_button_mapping"))?;
+    proxy
+        .clear_button_mapping(slot)
+        .await
+        .map_err(fmt_err("clear_button_mapping"))
+}
+
+/// Standard-button binding (host-side capture table; persists only — the
+/// capture engine picks the table up at its next start).
+#[tauri::command]
+async fn set_standard_mapping(
+    client: tauri::State<'_, CoreClient>,
+    button: u16,
+    kind: String,
+    arg: String,
+) -> Result<(), String> {
+    let proxy = client.proxy().await.map_err(fmt_err("set_standard_mapping"))?;
+    proxy
+        .set_standard_mapping(button, &kind, &arg)
+        .await
+        .map_err(fmt_err("set_standard_mapping"))
+}
+
+/// Remove a standard button's binding.
+#[tauri::command]
+async fn clear_standard_mapping(
+    client: tauri::State<'_, CoreClient>,
+    button: u16,
+) -> Result<(), String> {
+    let proxy = client.proxy().await.map_err(fmt_err("clear_standard_mapping"))?;
+    proxy
+        .clear_standard_mapping(button)
+        .await
+        .map_err(fmt_err("clear_standard_mapping"))
+}
+
+/// Create an empty Macro in the active Profile; returns its id.
+#[tauri::command]
+async fn add_macro(client: tauri::State<'_, CoreClient>, name: String) -> Result<String, String> {
+    let proxy = client.proxy().await.map_err(fmt_err("add_macro"))?;
+    proxy.add_macro(&name).await.map_err(fmt_err("add_macro"))
+}
+
+/// Delete a Macro from the active Profile.
+#[tauri::command]
+async fn delete_macro(client: tauri::State<'_, CoreClient>, id: String) -> Result<(), String> {
+    let proxy = client.proxy().await.map_err(fmt_err("delete_macro"))?;
+    proxy.delete_macro(&id).await.map_err(fmt_err("delete_macro"))
+}
+
+/// Replace a Macro's ordered steps (add / remove / reorder all land here as
+/// the full list).
+#[tauri::command]
+async fn set_macro_steps(
+    client: tauri::State<'_, CoreClient>,
+    id: String,
+    steps: Vec<hidra_ui::MacroStep>,
+) -> Result<(), String> {
+    let proxy = client.proxy().await.map_err(fmt_err("set_macro_steps"))?;
+    proxy
+        .set_macro_steps(&id, steps)
+        .await
+        .map_err(fmt_err("set_macro_steps"))
+}
+
 /// The tray's / the UI's Quit: the Core daemon exits cleanly.
 #[tauri::command]
 async fn quit(client: tauri::State<'_, CoreClient>) -> Result<(), String> {
@@ -153,6 +280,16 @@ fn main() {
             delete_profile,
             set_active_profile,
             set_profile_bindings,
+            set_dpi,
+            set_polling_rate,
+            set_hires_wheel,
+            set_button_mapping,
+            clear_button_mapping,
+            set_standard_mapping,
+            clear_standard_mapping,
+            add_macro,
+            delete_macro,
+            set_macro_steps,
             quit
         ])
         .run(tauri::generate_context!())
