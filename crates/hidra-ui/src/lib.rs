@@ -196,6 +196,41 @@ pub struct OnboardState {
     pub profiles: Vec<OnboardProfile>,
 }
 
+/// The G915 tab's read state (the active Profile's stored G915 configuration +
+/// the read-only device facts). Mirrors `hidra_core::db::G915State`.
+#[derive(
+    Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, zbus::zvariant::Type,
+)]
+pub struct G915State {
+    /// The stored LED brightness, 0..=100 (feature `0x8040`).
+    pub brightness: u8,
+    /// The stored report rate in ms (feature `0x8060`, 1..=8).
+    pub report_rate_ms: u8,
+    /// The G-key remaps (device-side divert): stable indices 1..=9
+    /// (G1–G5 = 1..5, M1–M3 = 6..8, MR = 9).
+    pub gkeys: Vec<ButtonMapping>,
+    /// The standard-key remaps (host-side capture table).
+    pub keys: Vec<ButtonMapping>,
+    /// The host count (read-only in v1; 0 when unreadable).
+    pub host_count: u8,
+    /// The current host index (read-only in v1).
+    pub current_host: u8,
+    /// The on-board panel's read state (read-only in v1).
+    pub onboard: OnboardState,
+}
+
+/// The PRO X tab's read state (the active Profile's stored PRO X
+/// configuration). Mirrors `hidra_core::db::ProXState`.
+#[derive(
+    Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, zbus::zvariant::Type,
+)]
+pub struct ProXState {
+    /// The stored 10-band EQ gains in dB (feature `0x8310`, signed).
+    pub eq: Vec<i8>,
+    /// The stored sidetone level, 0..=100 (feature `0x8300`).
+    pub sidetone: u8,
+}
+
 /// The Core's D-Bus API — the seam every UI surface builds on.
 ///
 /// Read side (the UI renders from these):
@@ -216,6 +251,9 @@ pub struct OnboardState {
 /// - [`Self::get_g502_state`] / [`Self::get_onboard_state`] — the G502 X
 ///   tab's reads (ticket #20): the active Profile's stored G502 X
 ///   configuration, and the device's read-only on-board state.
+/// - [`Self::get_g915_state`] / [`Self::get_prox_state`] — the G915 and PRO X
+///   tabs' reads (ticket #21): the active Profile's stored G915 configuration
+///   (+ the read-only host info / on-board panel) and the PRO X EQ + sidetone.
 ///
 /// Edit side (the UI is a pure client — ADR-0004: the Core owns every push;
 /// every edit persists through the Config store and, where it is
@@ -236,6 +274,15 @@ pub struct OnboardState {
 ///   — the G502 X tab's edits (ticket #20). The device-facing ones push
 ///   immediately; a failed push comes back as an error (the UI's toast) and
 ///   is retried on the next change.
+/// - [`Self::set_g915_brightness`] / [`Self::set_g915_polling_rate`] /
+///   [`Self::set_g915_gkey_mapping`] / [`Self::clear_g915_gkey_mapping`] /
+///   [`Self::set_g915_key_mapping`] / [`Self::clear_g915_key_mapping`] — the
+///   G915 tab's edits (ticket #21). The device-facing ones (brightness,
+///   polling rate, G-key mappings) push immediately; the standard-key table
+///   persists only (the capture engine picks it up at its next start).
+/// - [`Self::set_prox_eq`] / [`Self::set_prox_sidetone`] — the PRO X tab's
+///   edits (ticket #21): both push immediately (the EQ over the raw V1 wire,
+///   the sidetone over the typed feature).
 /// - [`Self::quit`] — the tray's / the UI's Quit: the daemon exits cleanly.
 ///
 /// Signals: `ActiveProfileChanged` (the Profiles tab / tray follow the
@@ -256,6 +303,8 @@ pub trait Hidra1 {
     fn get_bindings(&self) -> zbus::Result<Vec<BindingInfo>>;
     fn get_g502_state(&self) -> zbus::Result<G502State>;
     fn get_onboard_state(&self) -> zbus::Result<OnboardState>;
+    fn get_g915_state(&self) -> zbus::Result<G915State>;
+    fn get_prox_state(&self) -> zbus::Result<ProXState>;
 
     fn create_profile(&self, name: &str) -> zbus::Result<ProfileInfo>;
     fn rename_profile(&self, id: &str, name: &str) -> zbus::Result<()>;
@@ -275,6 +324,18 @@ pub trait Hidra1 {
     fn add_macro(&self, name: &str) -> zbus::Result<String>;
     fn delete_macro(&self, id: &str) -> zbus::Result<()>;
     fn set_macro_steps(&self, id: &str, steps: Vec<MacroStep>) -> zbus::Result<()>;
+
+    // G915 tab (ticket #21).
+    fn set_g915_brightness(&self, level: u8) -> zbus::Result<()>;
+    fn set_g915_polling_rate(&self, ms: u8) -> zbus::Result<()>;
+    fn set_g915_gkey_mapping(&self, key: u16, kind: &str, arg: &str) -> zbus::Result<()>;
+    fn clear_g915_gkey_mapping(&self, key: u16) -> zbus::Result<()>;
+    fn set_g915_key_mapping(&self, key: u16, kind: &str, arg: &str) -> zbus::Result<()>;
+    fn clear_g915_key_mapping(&self, key: u16) -> zbus::Result<()>;
+
+    // PRO X tab (ticket #21).
+    fn set_prox_eq(&self, gains: Vec<i8>) -> zbus::Result<()>;
+    fn set_prox_sidetone(&self, level: u8) -> zbus::Result<()>;
 
     fn quit(&self) -> zbus::Result<()>;
 
@@ -352,9 +413,10 @@ impl CoreClient {
     }
 
     /// The read side as one snapshot (the frontend renders the whole UI from
-    /// one call — one round-trip instead of nine): profiles + active id +
+    /// one call — one round-trip instead of eleven): profiles + active id +
     /// devices + conflicts + Bindings + per-app state + focused app + the
-    /// G502 X tab's state + the on-board panel's state.
+    /// G502 X tab's state + the on-board panel's state + the G915 tab's state
+    /// + the PRO X tab's state.
     pub async fn snapshot(&self) -> zbus::Result<UiSnapshot> {
         let proxy = self.proxy().await?;
         Ok(UiSnapshot {
@@ -367,6 +429,8 @@ impl CoreClient {
             focused_app: proxy.get_focused_app().await?,
             g502: proxy.get_g502_state().await?,
             onboard: proxy.get_onboard_state().await?,
+            g915: proxy.get_g915_state().await?,
+            prox: proxy.get_prox_state().await?,
         })
     }
 }
@@ -400,6 +464,12 @@ pub struct UiSnapshot {
     /// The on-board panel's read state (ticket #20): the device's mode and
     /// read-only profile list.
     pub onboard: OnboardState,
+    /// The G915 tab's read state (ticket #21): the active Profile's stored
+    /// brightness / report rate / G-key + standard-key tables + the host info.
+    pub g915: G915State,
+    /// The PRO X tab's read state (ticket #21): the active Profile's stored
+    /// 10-band EQ + sidetone.
+    pub prox: ProXState,
 }
 
 /// The focus extension's autocomplete source, degrading to an empty list when
@@ -442,6 +512,8 @@ mod tests {
         _assert_is_dbus_type::<G502State>();
         _assert_is_dbus_type::<OnboardProfile>();
         _assert_is_dbus_type::<OnboardState>();
+        _assert_is_dbus_type::<G915State>();
+        _assert_is_dbus_type::<ProXState>();
     }
 
     #[test]
@@ -586,6 +658,8 @@ mod tests {
                 drop(p.get_bindings());
                 drop(p.get_g502_state());
                 drop(p.get_onboard_state());
+                drop(p.get_g915_state());
+                drop(p.get_prox_state());
                 drop(p.create_profile("x"));
                 drop(p.rename_profile("x", "y"));
                 drop(p.duplicate_profile("x"));
@@ -609,6 +683,14 @@ mod tests {
                         delay_ms: 0,
                     }],
                 ));
+                drop(p.set_g915_brightness(80));
+                drop(p.set_g915_polling_rate(2));
+                drop(p.set_g915_gkey_mapping(1, "key", "A"));
+                drop(p.clear_g915_gkey_mapping(1));
+                drop(p.set_g915_key_mapping(30, "key", "B"));
+                drop(p.clear_g915_key_mapping(30));
+                drop(p.set_prox_eq(vec![0; 10]));
+                drop(p.set_prox_sidetone(40));
                 drop(p.quit());
             };
             let _ = p;

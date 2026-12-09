@@ -256,6 +256,135 @@ async fn set_macro_steps(
         .map_err(fmt_err("set_macro_steps"))
 }
 
+// ---------------------------------------------------------------- G915 tab
+
+// Ticket #21: the G915 tab's edits are one-liners over the typed proxy,
+// exactly like the G502 X tab above — the Core persists and pushes
+// (ADR-0004). A failed push surfaces as an error string the frontend turns
+// into a toast (spec §6: nothing crashes, nothing is silent).
+
+/// LED brightness edit (0..=100, validated by the Core): persisted + pushed.
+#[tauri::command]
+async fn set_g915_brightness(
+    client: tauri::State<'_, CoreClient>,
+    level: u8,
+) -> Result<(), String> {
+    let proxy = client
+        .proxy()
+        .await
+        .map_err(fmt_err("set_g915_brightness"))?;
+    proxy
+        .set_g915_brightness(level)
+        .await
+        .map_err(fmt_err("set_g915_brightness"))
+}
+
+/// Polling-rate edit (1..=8 ms).
+#[tauri::command]
+async fn set_g915_polling_rate(client: tauri::State<'_, CoreClient>, ms: u8) -> Result<(), String> {
+    let proxy = client
+        .proxy()
+        .await
+        .map_err(fmt_err("set_g915_polling_rate"))?;
+    proxy
+        .set_g915_polling_rate(ms)
+        .await
+        .map_err(fmt_err("set_g915_polling_rate"))
+}
+
+/// G-key binding (G1–G5 / M1–M3 / MR, stable indices 1..=9 → action):
+/// persisted + pushed (the standing re-arm writes the device-side divert).
+#[tauri::command]
+async fn set_g915_gkey_mapping(
+    client: tauri::State<'_, CoreClient>,
+    key: u16,
+    kind: String,
+    arg: String,
+) -> Result<(), String> {
+    let proxy = client
+        .proxy()
+        .await
+        .map_err(fmt_err("set_g915_gkey_mapping"))?;
+    proxy
+        .set_g915_gkey_mapping(key, &kind, &arg)
+        .await
+        .map_err(fmt_err("set_g915_gkey_mapping"))
+}
+
+/// Remove a G-key's binding.
+#[tauri::command]
+async fn clear_g915_gkey_mapping(
+    client: tauri::State<'_, CoreClient>,
+    key: u16,
+) -> Result<(), String> {
+    let proxy = client
+        .proxy()
+        .await
+        .map_err(fmt_err("clear_g915_gkey_mapping"))?;
+    proxy
+        .clear_g915_gkey_mapping(key)
+        .await
+        .map_err(fmt_err("clear_g915_gkey_mapping"))
+}
+
+/// Standard-key binding (host-side capture table; persists only — the capture
+/// engine picks the table up at its next start).
+#[tauri::command]
+async fn set_g915_key_mapping(
+    client: tauri::State<'_, CoreClient>,
+    key: u16,
+    kind: String,
+    arg: String,
+) -> Result<(), String> {
+    let proxy = client
+        .proxy()
+        .await
+        .map_err(fmt_err("set_g915_key_mapping"))?;
+    proxy
+        .set_g915_key_mapping(key, &kind, &arg)
+        .await
+        .map_err(fmt_err("set_g915_key_mapping"))
+}
+
+/// Remove a standard key's binding.
+#[tauri::command]
+async fn clear_g915_key_mapping(
+    client: tauri::State<'_, CoreClient>,
+    key: u16,
+) -> Result<(), String> {
+    let proxy = client
+        .proxy()
+        .await
+        .map_err(fmt_err("clear_g915_key_mapping"))?;
+    proxy
+        .clear_g915_key_mapping(key)
+        .await
+        .map_err(fmt_err("clear_g915_key_mapping"))
+}
+
+// ---------------------------------------------------------------- PRO X tab
+
+/// The 10-band EQ gains edit (signed i8 dB; the full vector — the feature has
+/// no per-band write): persisted + pushed (the raw V1 wire).
+#[tauri::command]
+async fn set_prox_eq(client: tauri::State<'_, CoreClient>, gains: Vec<i8>) -> Result<(), String> {
+    let proxy = client.proxy().await.map_err(fmt_err("set_prox_eq"))?;
+    proxy
+        .set_prox_eq(gains)
+        .await
+        .map_err(fmt_err("set_prox_eq"))
+}
+
+/// Sidetone level edit (0..=100): persisted + pushed (the echo confirms).
+#[tauri::command]
+async fn set_prox_sidetone(client: tauri::State<'_, CoreClient>, level: u8) -> Result<(), String> {
+    let proxy = client.proxy().await.map_err(fmt_err("set_prox_sidetone"))?;
+    proxy
+        .set_prox_sidetone(level)
+        .await
+        .map_err(fmt_err("set_prox_sidetone"))
+}
+
 /// The tray's / the UI's Quit: the Core daemon exits cleanly.
 #[tauri::command]
 async fn quit(client: tauri::State<'_, CoreClient>) -> Result<(), String> {
@@ -299,6 +428,14 @@ fn main() {
             add_macro,
             delete_macro,
             set_macro_steps,
+            set_g915_brightness,
+            set_g915_polling_rate,
+            set_g915_gkey_mapping,
+            clear_g915_gkey_mapping,
+            set_g915_key_mapping,
+            clear_g915_key_mapping,
+            set_prox_eq,
+            set_prox_sidetone,
             quit
         ])
         .run(tauri::generate_context!())

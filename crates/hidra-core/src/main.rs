@@ -337,11 +337,17 @@ async fn run() -> anyhow::Result<()> {
     // daemon's edits would persist but never reach the mouse). The startup
     // Activation above already proved the transport works when it pushed;
     // re-probe here so a headless / CI start (no hidraw) keeps the runtime
-    // path (a no-op there) instead of opening nodes on every edit.
+    // path (a no-op there) instead of opening nodes on every edit. The probe
+    // covers every managed Device kind (ticket #21): the G502 X (0x4099),
+    // the G915 (0xc33e) and the PRO X (0x0aba) — the headset's EQ/sidetone
+    // edits must reach hardware when it is the only live Device.
     if hidra_core::detection::transport::find_live_node(0x4099)
         .await
         .is_ok()
         || hidra_core::detection::transport::find_live_node(0xc33e)
+            .await
+            .is_ok()
+        || hidra_core::detection::transport::find_live_node(0x0aba)
             .await
             .is_ok()
     {

@@ -17,6 +17,8 @@
     <nav>
       <button id="tab-profiles" class="tab active" type="button">Profiles</button>
       <button id="tab-g502x" class="tab" type="button">G502 X</button>
+      <button id="tab-g915" class="tab" type="button">G915</button>
+      <button id="tab-prox" class="tab" type="button">PRO X</button>
     </nav>
 
     <main>
@@ -135,6 +137,122 @@
           <span class="hint">Core-managed — never toggled from here.</span>
         </div>
         <ul id="onboard-list" class="onboard"></ul>
+      </section>
+
+      <!-- G915 tab (ticket #21): brightness, polling rate, G-keys, standard
+           keys, host info, on-board panel. Pure D-Bus client — every edit is
+           one command the Core persists and pushes (ADR-0004). Offline =
+           greyed + badge, nothing editable. -->
+      <section id="pane-g915" hidden>
+        <div class="row">
+          <h2>G915</h2>
+          <span id="g915-battery" class="badge"></span>
+          <span id="g915-offline" class="badge err" hidden>offline</span>
+        </div>
+        <p class="hint" id="g915-offline-hint" hidden>
+          The device is offline (asleep or out of range) — settings are not
+          editable; the active Profile re-pushes on return.
+        </p>
+
+        <div class="row">
+          <h2>LED brightness</h2>
+          <span id="g915-brightness-value" class="badge"></span>
+        </div>
+        <input id="g915-brightness-slider" type="range" min="0" max="100" step="1" />
+        <p class="hint">Pushed immediately — the re-read confirms the device value changed.</p>
+
+        <div class="row">
+          <h2>Polling rate</h2>
+          <select id="g915-polling-rate">
+            <option value="8">125 Hz (8 ms)</option>
+            <option value="4">250 Hz (4 ms)</option>
+            <option value="2">500 Hz (2 ms)</option>
+            <option value="1">1000 Hz (1 ms)</option>
+          </select>
+        </div>
+        <p class="hint">
+          In on-board mode the keyboard's own profile rate may win over this
+          push — the write lands either way.
+        </p>
+
+        <h2>G-keys</h2>
+        <p class="hint">
+          Device-side remap (divert): each bound key reports to the Core, which
+          re-injects the action. The binding survives re-enumeration (the Core
+          re-pushes the divert on every Activation).
+        </p>
+        <table id="g915-gkey-table" class="map-table">
+          <thead>
+            <tr><th>Key</th><th>Action</th><th>Arg</th><th></th></tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+
+        <h2>Standard keys</h2>
+        <p class="hint">
+          Host-side capture table — the <code>hidra capture</code> engine picks
+          changes up at its next start. Bind via capture, then assign an action
+          here.
+        </p>
+        <table id="g915-key-table" class="map-table">
+          <thead>
+            <tr><th>Key</th><th>Action</th><th>Arg</th><th></th></tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+
+        <h2>Host</h2>
+        <div class="row">
+          <span>Host channel:</span>
+          <span id="g915-host" class="badge"></span>
+          <span class="hint">Read-only in v1 (feature 0x1814/0x1815).</span>
+        </div>
+
+        <h2>On-board profiles <span class="badge">writable in v1.1</span></h2>
+        <div class="row">
+          <span>Mode:</span>
+          <span id="g915-onboard-mode" class="badge"></span>
+          <span class="hint">Core-managed — never toggled from here.</span>
+        </div>
+        <ul id="g915-onboard-list" class="onboard"></ul>
+      </section>
+
+      <!-- PRO X tab (ticket #21): 10-band EQ + presets, sidetone, and the
+           v1.1 ceiling badge. Pure D-Bus client — every edit is one command
+           the Core persists and pushes (ADR-0004). Offline = greyed + badge. -->
+      <section id="pane-prox" hidden>
+        <div class="row">
+          <h2>PRO X</h2>
+          <span id="prox-battery" class="badge"></span>
+          <span id="prox-offline" class="badge err" hidden>offline</span>
+        </div>
+        <p class="hint" id="prox-offline-hint" hidden>
+          The device is offline (asleep or out of range) — settings are not
+          editable; the active Profile re-pushes on return.
+        </p>
+        <div class="banner">
+          Volume / mix / mic controls arrive in v1.1 via the Linux audio stack.
+        </div>
+
+        <div class="row">
+          <h2>Equalizer</h2>
+          <span id="prox-eq-preset" class="badge"></span>
+        </div>
+        <div id="prox-eq-presets" class="chips"></div>
+        <div id="prox-eq-bands" class="eq-bands"></div>
+        <p class="hint">
+          10 bands (the feature's real count; G HUB presents 5). Pushed
+          immediately — the whole set lands in one write.
+        </p>
+
+        <div class="row">
+          <h2>Sidetone</h2>
+          <span id="prox-sidetone-value" class="badge"></span>
+        </div>
+        <input id="prox-sidetone-slider" type="range" min="0" max="100" step="1" />
+        <p class="hint">
+          Mic sidetone level (0–100). The device's echo confirms the write.
+        </p>
       </section>
 
       <section id="pane-devices">

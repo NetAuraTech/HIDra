@@ -80,6 +80,54 @@ pub async fn push_profile(profile: &Profile) -> Vec<String> {
         }
         Err(e) => summary.push(format!("G502 X: HiRes wheel push skipped ({e})")),
     }
+    // G915 (ticket #21): the brightness (0x8040) and the report rate (0x8060)
+    // — each write reads back. The G-key divert re-arm below is the third
+    // device-side push (binding-gated by the engine).
+    match transport::set_g915_brightness(profile.g915.brightness).await {
+        Ok((written, read_back)) if written == read_back => {
+            summary.push(format!(
+                "G915: brightness {written} pushed (read back {read_back})"
+            ));
+        }
+        Ok((written, read_back)) => {
+            summary.push(format!(
+                "G915: brightness {written} written but read back {read_back} (mismatch)"
+            ));
+        }
+        Err(e) => summary.push(format!("G915: brightness push skipped ({e})")),
+    }
+    match transport::set_g915_report_rate(profile.g915.report_rate).await {
+        Ok((written, read_back)) if written == read_back => {
+            summary.push(format!(
+                "G915: report rate {written} ms pushed (read back {read_back} ms)"
+            ));
+        }
+        Ok((written, read_back)) => {
+            summary.push(format!(
+                "G915: report rate {written} ms written but read back {read_back} ms (mismatch)"
+            ));
+        }
+        Err(e) => summary.push(format!("G915: report rate push skipped ({e})")),
+    }
+    // PRO X (ticket #21): the EQ gains (0x8310, raw V1 wire) and the sidetone
+    // (0x8300). The EQ write has no read-back in the push itself (the gains
+    // read is a separate surface); the sidetone's echo is the confirmation.
+    match transport::write_prox_eq_gains(&profile.prox.eq).await {
+        Ok(()) => summary.push(format!(
+            "PRO X: EQ gains pushed ({} bands)",
+            profile.prox.eq.len()
+        )),
+        Err(e) => summary.push(format!("PRO X: EQ gains push skipped ({e})")),
+    }
+    match transport::set_prox_sidetone(profile.prox.sidetone).await {
+        Ok(echo) => {
+            summary.push(format!(
+                "PRO X: sidetone {} pushed (echo {echo})",
+                profile.prox.sidetone
+            ));
+        }
+        Err(e) => summary.push(format!("PRO X: sidetone push skipped ({e})")),
+    }
     // The device-side remaps (ticket #17): re-arm the G915's G-key divert and
     // — only when the Profile has an explicit firmware binding — the G502 X's
     // (complete) spy mapping / host mode on their live nodes. The divert
@@ -200,15 +248,62 @@ pub async fn push_profile_strict(
             PushOutcome::Failed(g502_failures.join("; "))
         },
     ));
-    // G915: the G-key divert re-arm (unconditional — its state cannot be read
-    // back). A not-present Device is a skip, not a failure.
+    // G915 (ticket #21): the brightness + report-rate pushes (each reads
+    // back), then the G-key divert re-arm (unconditional — its state cannot be
+    // read back). A not-present Device is a skip, not a failure: no outcome
+    // is pushed when the live node cannot be found.
     if let Ok(node) = transport::find_live_node(0xc33e).await {
-        let pushes = rearm_pushes(crate::device::DeviceKind::G915, profile);
-        let outcome = match real::rearm_node(&node, &pushes).await {
-            Ok(()) => PushOutcome::Ok,
-            Err(e) => PushOutcome::Failed(format!("G-key divert re-arm failed ({e})")),
-        };
-        outcomes.push((crate::device::DeviceKind::G915, outcome));
+        let mut g915_failures = Vec::new();
+        match transport::set_g915_brightness(profile.g915.brightness).await {
+            Ok((written, read_back)) if written == read_back => {}
+            Ok((written, read_back)) => g915_failures.push(format!(
+                "brightness {written} written but read back {read_back} (mismatch)"
+            )),
+            Err(e) => g915_failures.push(format!("brightness push failed ({e})")),
+        }
+        match transport::set_g915_report_rate(profile.g915.report_rate).await {
+            Ok((written, read_back)) if written == read_back => {}
+            Ok((written, read_back)) => g915_failures.push(format!(
+                "report rate {written} ms written but read back {read_back} ms (mismatch)"
+            )),
+            Err(e) => g915_failures.push(format!("report rate push failed ({e})")),
+        }
+        if g915_failures.is_empty() {
+            let pushes = rearm_pushes(crate::device::DeviceKind::G915, profile);
+            if let Err(e) = real::rearm_node(&node, &pushes).await {
+                g915_failures.push(format!("G-key divert re-arm failed ({e})"));
+            }
+        }
+        outcomes.push((
+            crate::device::DeviceKind::G915,
+            if g915_failures.is_empty() {
+                PushOutcome::Ok
+            } else {
+                PushOutcome::Failed(g915_failures.join("; "))
+            },
+        ));
+    }
+    // PRO X (ticket #21): the EQ gains (raw V1 write) + the sidetone (the
+    // echo is the confirmation). A not-present Device is a skip, not a
+    // failure: no outcome is pushed when the live node cannot be found.
+    if transport::find_live_node(0x0aba).await.is_ok() {
+        let mut prox_failures = Vec::new();
+        match transport::write_prox_eq_gains(&profile.prox.eq).await {
+            Ok(()) => {}
+            Err(e) => prox_failures.push(format!("EQ gains write failed ({e})")),
+        }
+        match transport::set_prox_sidetone(profile.prox.sidetone).await {
+            Ok(_) => {}
+            Err(e) => prox_failures.push(format!("sidetone write failed ({e})")),
+        }
+        outcomes.push((
+            crate::device::DeviceKind::ProX,
+            if prox_failures.is_empty() {
+                PushOutcome::Ok
+            } else {
+                PushOutcome::Failed(prox_failures.join("; "))
+            },
+        ));
     }
     outcomes
 }

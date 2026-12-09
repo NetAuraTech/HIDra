@@ -40,11 +40,16 @@ use hidpp::channel::HidppChannel;
 use hidpp::feature::adc_measurement::{AdcMeasurement, AdcMeasurementFeature};
 use hidpp::feature::adjustable_dpi::AdjustableDpiFeature;
 use hidpp::feature::battery_voltage::BatteryVoltageFeature;
+use hidpp::feature::brightness_control::BrightnessControlFeature;
+use hidpp::feature::change_host::ChangeHostFeature;
 use hidpp::feature::device_information::DeviceInformationFeature;
 use hidpp::feature::hires_wheel::HiResWheelFeature;
 use hidpp::feature::report_rate::ReportRateFeature;
+use hidpp::feature::sidetone::SidetoneFeature;
 use hidpp::feature::unified_battery::UnifiedBatteryFeature;
+use hidpp::nibble::U4;
 use hidpp::protocol::ProtocolVersion;
+use hidpp::protocol::v20::{ErrorType, Hidpp20Error, Message, MessageHeader};
 use hidra_hidpp::AsyncHidChannel;
 
 use super::ids::{
@@ -490,6 +495,230 @@ pub async fn set_hires_wheel(high: bool) -> anyhow::Result<(bool, bool)> {
     wheel.set_wheel_mode(mode).await?;
     let read_back = wheel.get_wheel_mode().await?;
     Ok((high, read_back.resolution == WheelResolution::High))
+}
+
+// ---------------------------------------------------------------------------
+// G915 (ticket #21): brightness (0x8040) + report rate (0x8060) over the live
+// child node, both typed openlogi features with the read-back shape the G502 X
+// writers use.
+// ---------------------------------------------------------------------------
+
+/// Write the G915's LED brightness (`0x8040` fn 2) on its live Channel, then
+/// read it back. Returns (written, read-back), both 0..=100.
+///
+/// The typed `BrightnessControlFeature` declares version 1 while the G915
+/// reports the feature at version 0 — openlogi's `add_feature` does not enforce
+/// the declared version ("the caller is responsible"), and fn 1/2 carry the
+/// same wire semantics on both versions, so the typed path is correct here.
+pub async fn set_g915_brightness(level: u8) -> anyhow::Result<(u8, u8)> {
+    let target = find_live_node(0xc33e).await?;
+    let Some(brightness) = target.feature::<BrightnessControlFeature>().await else {
+        anyhow::bail!("the live G915 does not expose BRIGHTNESS CONTROL 0x8040");
+    };
+    let written = u16::from(level);
+    brightness.set_brightness(written).await?;
+    let read_back = brightness.get_brightness().await?;
+    Ok((level, u8::try_from(read_back).unwrap_or(0)))
+}
+
+/// Write the G915's report rate (polling, `0x8060` fn 2) on its live Channel,
+/// then read it back. Returns (written ms, read-back ms).
+///
+/// Same feature as the G502 X's polling rate (1..=8 ms); the openlogi feature
+/// rejects an out-of-range value before it is sent.
+pub async fn set_g915_report_rate(ms: u8) -> anyhow::Result<(u8, u8)> {
+    let target = find_live_node(0xc33e).await?;
+    let Some(rate) = target.feature::<ReportRateFeature>().await else {
+        anyhow::bail!("the live G915 does not expose REPORT RATE 0x8060");
+    };
+    rate.set_report_rate(ms).await?;
+    let read_back = rate.get_report_rate().await?;
+    Ok((ms, read_back))
+}
+
+/// The G915's host state (ticket #21, read-only in v1): the host count and the
+/// current host index from CHANGE HOST (`0x1814` fn 0). `None` when the feature
+/// is not present or the read fails — the tab shows "unknown", never crashes.
+pub async fn read_g915_host_info() -> Option<(u8, u8)> {
+    let target = find_live_node(0xc33e).await.ok()?;
+    let host = target.feature::<ChangeHostFeature>().await?;
+    match tokio::time::timeout(READ_TIMEOUT, host.get_host_info()).await {
+        Ok(Ok(info)) => Some((info.host_count, info.current_host)),
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PRO X (ticket #21): sidetone (0x8300, typed) + the EQ (0x8310) over the raw
+// `send_v20` path — the dump reports the feature at **V1** while openlogi's
+// typed `EqualizerFeature` is V2-only (its fn 3/4/5 carry a different wire
+// semantics plus the mic-noise-reduction functions), so the V1 wire goes
+// through the same raw channel path as the GKEY divert (`remap::real`).
+// ---------------------------------------------------------------------------
+
+/// Write the PRO X's sidetone level (`0x8300` fn 1, 0..=100) on its live
+/// Channel; the device's echo is the confirmation (the openlogi feature
+/// returns it).
+pub async fn set_prox_sidetone(level: u8) -> anyhow::Result<u8> {
+    let target = find_live_node(0x0aba).await?;
+    let Some(sidetone) = target.feature::<SidetoneFeature>().await else {
+        anyhow::bail!("the live PRO X does not expose SIDETONE 0x8300");
+    };
+    // The openlogi feature rejects > 100 before it is sent; the echo is the
+    // read-back confirmation.
+    sidetone.set_sidetone_level(level).await.map_err(Into::into)
+}
+
+/// The PRO X's EQ state (ticket #21): `(gains, frequencies)` — the 10 signed
+/// dB gains and the 10 band frequencies in Hz, read over the raw V1 wire
+/// (Solaar `settings_templates.py::Equalizer`: fn 0 info `!BBBBB` =
+/// count/dbRange/caps/dbMin/dbMax, fn 1 frequencies per 7-band page (u16 BE at
+/// `payload[2b+1..2b+3]`), fn 2 gains with read prefix `0x00` (signed i8 from
+/// response byte 0 when `rsbc = 0`)). `None` when the node/feature is absent
+/// or a read fails — the tab degrades to "EQ unavailable", never crashes.
+pub async fn read_prox_eq() -> Option<(Vec<i8>, Vec<u16>)> {
+    let target = find_live_node(0x0aba).await.ok()?;
+    let index = feature_index(&target, FEATURE_EQUALIZER).await?;
+    // fn 0 — info: count + range (dbMin/dbMax 0 means ±dbRange, Solaar's rule).
+    let info = eq_request(&target, index, 0, &[]).await?;
+    let count = *info.first()? as usize;
+    let db_range = *info.get(1)? as i8;
+    let _caps = info.get(2).copied().unwrap_or(0);
+    let _db_min = {
+        let raw = *info.get(3)?;
+        if raw == 0 { -db_range } else { raw as i8 }
+    };
+    let _db_max = {
+        let raw = *info.get(4)?;
+        if raw == 0 { db_range } else { raw as i8 }
+    };
+    // fn 1 — frequencies, 7 bands per page (the PRO X has 10 → 2 pages).
+    let pages = count.div_ceil(7);
+    let mut frequencies = Vec::with_capacity(count);
+    for page in 0..pages {
+        let reply = eq_request(&target, index, 1, &[u8::try_from(page * 7).ok()?]).await?;
+        for b in 0..7 {
+            if page * 7 + b >= count {
+                break;
+            }
+            let at = 2 * b + 1;
+            frequencies.push(u16::from_be_bytes([*reply.get(at)?, *reply.get(at + 1)?]));
+        }
+    }
+    // fn 2 — gains: read prefix 0x00, signed i8 gains from response byte 0
+    // (Solaar `PackedRangeValidator` with `rsbc = 0`).
+    let gains_reply = eq_request(&target, index, 2, &[0x00]).await?;
+    let gains: Vec<i8> = gains_reply.iter().take(count).map(|&b| b as i8).collect();
+    if gains.len() != count {
+        return None;
+    }
+    Some((gains, frequencies))
+}
+
+/// Write the PRO X's 10-band EQ gains (`0x8310` fn 3, V1 wire): prefix `0x02`
+/// followed by the signed i8 gains. The payload is 11 bytes (prefix + 10
+/// gains) — past the 3-byte short payload — so the write goes out as
+/// `Message::Long` explicitly (the PRO X is long-only, report id `0x11`;
+/// `normalize_outgoing` auto-widens a Short, but an 11-byte payload needs the
+/// Long shape anyway).
+///
+/// The full vector lands in one write (the feature has no per-band write).
+pub async fn write_prox_eq_gains(gains: &[i8]) -> anyhow::Result<()> {
+    if gains.len() != crate::config::EQ_BANDS {
+        anyhow::bail!(
+            "the EQ write carries {} gains, the feature has {}",
+            gains.len(),
+            crate::config::EQ_BANDS
+        );
+    }
+    let target = find_live_node(0x0aba).await?;
+    let index = feature_index(&target, FEATURE_EQUALIZER)
+        .await
+        .ok_or_else(|| anyhow::anyhow!("the live PRO X does not expose EQUALIZER 0x8310"))?;
+    let header = MessageHeader {
+        device_index: target.device_index,
+        feature_index: index,
+        function_id: U4::from_lo(FN_EQ_WRITE_GAINS),
+        software_id: target.channel().get_sw_id(),
+    };
+    let mut payload = [0u8; 16];
+    payload[0] = 0x02; // Solaar's write_prefix_bytes
+    for (i, gain) in gains.iter().enumerate() {
+        payload[1 + i] = gain.to_le_bytes()[0]; // i8 is bit-identical to its two's complement
+    }
+    target
+        .channel()
+        .send_v20(Message::Long(header, payload))
+        .await
+        .map(|_| ())
+        .map_err(Into::into)
+}
+
+/// One raw EQ request (the V1 fn set): `fnid` + `args`, on the feature at
+/// table index `index` of `node`'s channel. The response's payload is returned.
+async fn eq_request(node: &NodeAccess, index: u8, function: u8, args: &[u8]) -> Option<Vec<u8>> {
+    let header = MessageHeader {
+        device_index: node.device_index,
+        feature_index: index,
+        function_id: U4::from_lo(function),
+        software_id: node.channel().get_sw_id(),
+    };
+    let mut payload = [0u8; 3];
+    payload[..args.len().min(3)].copy_from_slice(&args[..args.len().min(3)]);
+    let reply = node
+        .channel()
+        .send_v20(Message::Short(header, payload))
+        .await
+        .ok()?;
+    Some(reply.extend_payload().to_vec())
+}
+
+/// Resolve the feature-table index of feature id `id` on a node (the root
+/// lookup — feature indexes are firmware-dependent, never hardcoded; the same
+/// shape as `remap::real::feature_index`).
+async fn feature_index(node: &NodeAccess, id: u16) -> Option<u8> {
+    let device = hidpp::device::Device::new(Arc::clone(node.channel()), node.device_index)
+        .await
+        .ok()?;
+    device
+        .root()
+        .get_feature(id)
+        .await
+        .ok()
+        .flatten()
+        .map(|info| info.index)
+}
+
+/// The EQUALIZER feature id (the raw V1 path — the typed feature is V2-only).
+const FEATURE_EQUALIZER: u16 = 0x8310;
+/// The EQ V1 write-gains function (`0x30` fnid = fn 3; Solaar's
+/// `write_fnid = 0x30`, prefix `0x02`).
+const FN_EQ_WRITE_GAINS: u8 = 3;
+
+/// Probe whether the PRO X's EQ carries the V2 mic-noise-reduction functions
+/// (fn 4/5): `InvalidFunctionId` (7) = the V1-only wire this module implements.
+/// Informational (the tab does not gate on it — the dump says V1); kept as the
+/// spec #11 §10 item 9 build-time probe, exposed for the host verification.
+pub async fn prox_eq_is_v1() -> Option<bool> {
+    let target = find_live_node(0x0aba).await.ok()?;
+    let index = feature_index(&target, FEATURE_EQUALIZER).await?;
+    let header = MessageHeader {
+        device_index: target.device_index,
+        feature_index: index,
+        function_id: U4::from_lo(4),
+        software_id: target.channel().get_sw_id(),
+    };
+    match target
+        .channel()
+        .send_v20(Message::Short(header, [0; 3]))
+        .await
+    {
+        // fn 4 answering = V2 (mic noise reduction present); InvalidFunctionId
+        // (or any other feature error) = the V1-only wire.
+        Ok(_) => Some(false),
+        Err(Hidpp20Error::Feature(ErrorType::InvalidFunctionId)) => Some(true),
+        Err(_) => None,
+    }
 }
 
 /// Find the **live** node of a Logitech product (`product_id`: the WPID for a
