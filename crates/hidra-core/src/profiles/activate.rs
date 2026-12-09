@@ -37,11 +37,44 @@ use super::history::{Outcome, WriteEntry, WriteHistory};
 pub const FEATURE_ADJUSTABLE_DPI: u16 = 0x2201;
 /// BRIGHTNESS CONTROL (the G915's LED brightness).
 pub const FEATURE_BRIGHTNESS: u16 = 0x8040;
+/// REPORT RATE (the G502 X's polling rate, feature `0x8060`).
+pub const FEATURE_REPORT_RATE: u16 = 0x8060;
+/// HIRES WHEEL (the G502 X's high-resolution scrolling, feature `0x2121`).
+pub const FEATURE_HIRES_WHEEL: u16 = 0x2121;
 
 /// The register of the current-DPI cell of ADJUSTABLE DPI (2 bytes, LE).
 pub const REG_DPI_CURRENT: u8 = 0x00;
 /// The register of the brightness level of BRIGHTNESS CONTROL (0..=100).
 pub const REG_BRIGHTNESS: u8 = 0x01;
+/// The register of the report-rate cell of REPORT RATE (1 byte, ms).
+pub const REG_REPORT_RATE: u8 = 0x00;
+/// The register of the mode cell of HIRES WHEEL (the wheel mode, per the
+/// openlogi `WheelMode` layout: byte 0 carries the documented bits — target
+/// `0x01`, resolution `0x02`, inverted `0x04` — plus the firmware-owned
+/// extension flags).
+pub const REG_HIRES_WHEEL_MODE: u8 = 0x01;
+
+/// The documented resolution bit of the HIRES WHEEL mode byte (openlogi
+/// `WheelMode::RESOLUTION`): set = High ("smooth"), clear = Low ("normal").
+const HIRES_RESOLUTION_BIT: u8 = 0x02;
+/// The firmware-owned extension flag the G502 X's mode cell carries (the
+/// reverse-engineered analytics flag — openlogi `WheelModeExtension`). The
+/// fixture-level push preserves it; the real transport writes the mode
+/// through openlogi's read-modify-write (`set_wheel_mode`), which preserves
+/// every firmware-owned byte.
+const HIRES_EXTENSION_FLAG: u8 = 0x80;
+
+/// The HIRES WHEEL mode cell a Profile pushes for `hires` (the fixture
+/// encoding the fake's cell map uses): byte 0 = the firmware-owned extension
+/// flag with the documented resolution bit set per the Profile, byte 1 = the
+/// fixture's trailing byte.
+fn hires_mode_cell(hires: bool) -> Vec<u8> {
+    let mut flags = HIRES_EXTENSION_FLAG;
+    if hires {
+        flags |= HIRES_RESOLUTION_BIT;
+    }
+    vec![flags, 0x00]
+}
 
 /// One value the Profile asks of one Device.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,19 +89,31 @@ pub struct Push {
 
 /// The push set the active Profile asks of one Device, by kind.
 ///
-/// v1 reference surface (ticket #15): the mouse DPI — the path the transport
-/// already proves on hardware (`hidra set-dpi`). The G915 brightness rides
-/// along as the second reference case so the engine is exercised on two
-/// Devices; the remaining per-feature writes (report rate, EQ, sidetone, …)
-/// land in T5–T10 and extend this mapping.
+/// v1 surface (tickets #15 + #20): the G502 X's DPI, polling rate, and HiRes
+/// wheel; the G915's brightness. The remaining per-feature writes (EQ,
+/// sidetone, …) land with their tickets and extend this mapping.
 #[must_use]
 pub fn device_pushes(kind: DeviceKind, profile: &Profile) -> Vec<Push> {
     match kind {
-        DeviceKind::G502X => vec![Push {
-            feature: FEATURE_ADJUSTABLE_DPI,
-            register: REG_DPI_CURRENT,
-            value: profile.g502_x.dpi.to_le_bytes().to_vec(),
-        }],
+        DeviceKind::G502X => vec![
+            Push {
+                feature: FEATURE_ADJUSTABLE_DPI,
+                register: REG_DPI_CURRENT,
+                value: profile.g502_x.dpi.to_le_bytes().to_vec(),
+            },
+            Push {
+                feature: FEATURE_REPORT_RATE,
+                register: REG_REPORT_RATE,
+                // The rate is a single ms byte (1..=8); clamp so a stale or
+                // hand-edited value can never push an invalid rate.
+                value: vec![profile.g502_x.report_rate.clamp(1, 8)],
+            },
+            Push {
+                feature: FEATURE_HIRES_WHEEL,
+                register: REG_HIRES_WHEEL_MODE,
+                value: hires_mode_cell(profile.g502_x.hires_wheel),
+            },
+        ],
         DeviceKind::G915 => vec![Push {
             feature: FEATURE_BRIGHTNESS,
             register: REG_BRIGHTNESS,
@@ -256,6 +301,54 @@ mod tests {
     }
 
     #[test]
+    fn the_polling_rate_and_hires_wheel_push_land_on_the_device() {
+        // Ticket #20: the G502 X's push set carries the whole v1 surface —
+        // polling rate (0x8060) and HiRes wheel (0x2121) ride along with the
+        // DPI, each verifiable by re-read.
+        let h = Harness::new("fullsurface");
+        let mut profile = h.manager.active().unwrap();
+        profile.g502_x.report_rate = 2; // 500 Hz
+        profile.g502_x.hires_wheel = true; // smooth scrolling
+        let mut g502 = FakeDevice::g502x(); // fixture: 1 ms, hires off
+
+        let mut engine = Activate::new(vec![&mut g502 as &mut dyn Device], h.history.clone());
+        let outcome = engine.run(&profile);
+        assert!(outcome.all_succeeded());
+
+        // Re-read: the rate cell holds the ms byte, the mode cell carries the
+        // resolution bit (with the fixture's extension flag preserved).
+        assert_eq!(
+            g502.read(FEATURE_REPORT_RATE, REG_REPORT_RATE).unwrap(),
+            vec![0x02]
+        );
+        assert_eq!(
+            g502.read(FEATURE_HIRES_WHEEL, REG_HIRES_WHEEL_MODE)
+                .unwrap(),
+            vec![0x82, 0x00]
+        );
+        h.cleanup();
+    }
+
+    #[test]
+    fn the_default_profile_pushes_no_rate_or_hires_write() {
+        // The default Profile's rate (1 ms) and HiRes (off) already match the
+        // fixture, so the idempotent read-back skips both writes — only the
+        // DPI (850 vs the fixture's 2400) lands.
+        let h = Harness::new("defaultskip");
+        let profile = h.manager.active().unwrap();
+        let mut g502 = FakeDevice::g502x();
+        let mut engine = Activate::new(vec![&mut g502 as &mut dyn Device], h.history.clone());
+        let outcome = engine.run(&profile);
+        assert!(outcome.all_succeeded());
+        assert_eq!(
+            g502.write_count(),
+            1,
+            "only the DPI write lands (rate + HiRes match the fixture)"
+        );
+        h.cleanup();
+    }
+
+    #[test]
     fn changing_the_profile_and_activating_again_pushes_the_new_value() {
         let h = Harness::new("switch");
         h.manager.create("High DPI").unwrap();
@@ -279,10 +372,13 @@ mod tests {
 
     #[test]
     fn activation_is_idempotent_running_twice_pushes_once_effectively() {
-        // The first run writes the value; the second run reads it back, sees
-        // the Device already holds it, and performs no further write. The
-        // observable is the Device's absorbed-write count: it grows by exactly
-        // one across both runs (one effective push).
+        // The first run writes the values; the second run reads them back,
+        // sees the Device already holds them, and performs no further write.
+        // The observable is the Device's absorbed-write count: it grows by
+        // exactly the number of pushes the Profile owes across both runs (one
+        // effective push per value). The default Profile's DPI (850) differs
+        // from the fixture's 2400, while its report rate (1 ms) and HiRes
+        // wheel (off) already match the fixture — so exactly one write.
         let h = Harness::new("idempotent");
         let profile = h.manager.active().unwrap();
         let mut g502 = FakeDevice::g502x();
@@ -307,17 +403,18 @@ mod tests {
             1,
             "the second Activation performed no new write (idempotent)"
         );
-        // The history still records the second run's attempt (the read-back
-        // verification), so the audit trail shows both runs.
-        assert_eq!(history.len(), 2);
+        // The history still records the second run's attempts (the read-back
+        // verification of all three pushes), so the audit trail shows both
+        // runs: 3 pushes × 2 runs = 6 entries.
+        assert_eq!(history.len(), 6);
         h.cleanup();
     }
 
     #[test]
     fn per_feature_best_effort_one_device_failing_does_not_stop_the_others() {
         // The G502 X is asleep (offline) while the G915 is live: the G915's
-        // brightness push still reaches its Device, and the G502 X failure is
-        // recorded, not fatal.
+        // brightness push still reaches its Device, and the G502 X failures
+        // are recorded, not fatal.
         let h = Harness::new("besteffort");
         let profile = h.manager.active().unwrap();
         let mut asleep = FakeDevice::g502x().online(false);
@@ -328,8 +425,10 @@ mod tests {
         );
         let outcome = engine.run(&profile);
         assert!(!outcome.all_succeeded(), "the offline Device's push failed");
-        assert_eq!(outcome.failures.len(), 1);
-        assert_eq!(outcome.failures[0].kind, DeviceKind::G502X);
+        // The G502 X owes three pushes (DPI, report rate, HiRes wheel) — all
+        // three fail while it is asleep, each recorded.
+        assert_eq!(outcome.failures.len(), 3);
+        assert!(outcome.failures.iter().all(|f| f.kind == DeviceKind::G502X));
         // The G915's brightness (default 50) was pushed — the fake starts at
         // 50, so the push is the idempotent no-op success.
         let brightness = live.read(FEATURE_BRIGHTNESS, REG_BRIGHTNESS).unwrap();
@@ -339,7 +438,7 @@ mod tests {
 
     #[test]
     fn failed_push_is_retried_on_the_next_state_change() {
-        // The mouse is asleep at startup: the DPI push fails (recorded, not
+        // The mouse is asleep at startup: its pushes fail (recorded, not
         // fatal). The mouse wakes (the next state change) → the next
         // Activation retries and succeeds.
         let h = Harness::new("retry");
@@ -352,7 +451,7 @@ mod tests {
             engine.run(&profile)
         };
         assert!(!first.all_succeeded());
-        assert_eq!(first.failures.len(), 1);
+        assert_eq!(first.failures.len(), 3, "all three G502 X pushes failed");
         assert!(matches!(
             &first.failures[0].outcome,
             Outcome::Failed(msg) if msg == "device offline"
@@ -369,9 +468,10 @@ mod tests {
         assert!(second.all_succeeded(), "the retry reached the awake Device");
         assert_eq!(read_dpi(&mut g502), 850, "the retried push landed");
         assert_eq!(g502.write_count(), 1, "exactly one effective write");
-        // The history carries both attempts: the failure and the retry.
-        assert_eq!(history.len(), 2);
-        assert_eq!(history.failures().len(), 1);
+        // The history carries both attempts: the three failures and their
+        // retry (only the DPI write lands — rate + HiRes already match).
+        assert_eq!(history.len(), 6);
+        assert_eq!(history.failures().len(), 3);
         h.cleanup();
     }
 
@@ -405,7 +505,9 @@ mod tests {
             outcome.devices_considered,
             vec![DeviceKind::G502X, DeviceKind::G915]
         );
-        assert_eq!(outcome.writes_attempted.len(), 2);
+        // The G502 X owes three pushes (DPI, report rate, HiRes wheel) and the
+        // G915 one (brightness).
+        assert_eq!(outcome.writes_attempted.len(), 4);
         h.cleanup();
     }
 }

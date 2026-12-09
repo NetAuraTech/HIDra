@@ -65,9 +65,8 @@ use std::path::PathBuf;
 use futures::StreamExt as _;
 use hidpp::protocol::ProtocolVersion;
 use hidra_core::capture::CaptureSession;
-use hidra_core::config::{
-    Macro, MacroAction, MacroActionKind, Mapping, MappingAction, MappingInput, default_root,
-};
+use hidra_core::config::parse::{format_action, parse_action, parse_key};
+use hidra_core::config::{Macro, MacroActionKind, Mapping, MappingInput, default_root};
 use hidra_core::db::{self, CoreApi};
 use hidra_core::detection::{self, transport};
 use hidra_core::input::UinputChannel;
@@ -688,86 +687,9 @@ async fn profile(sub: Option<&str>, arg: Option<&str>) -> anyhow::Result<()> {
 // T5 — host-side capture: Mapping + Macro engines (ticket #16)
 // ---------------------------------------------------------------------------
 
-/// Parse a key argument: a decimal evdev code (`30`) or a well-known name
-/// (`KEY_A`, `A`, `BTN_LEFT`). The evdev code space is what the Mapping
-/// engine and the uinput reinjection speak.
-fn parse_key(arg: &str) -> anyhow::Result<u16> {
-    if let Ok(code) = arg.parse::<u16>() {
-        return Ok(code);
-    }
-    let name = arg.to_ascii_uppercase();
-    let name = name.strip_prefix("KEY_").unwrap_or(&name);
-    let code = match name {
-        "A" => 30,
-        "B" => 48,
-        "C" => 46,
-        "ENTER" => 28,
-        "ESC" | "ESCAPE" => 1,
-        "SPACE" => 57,
-        "TAB" => 15,
-        "SUPER" | "LEFTMETA" | "META" => 125,
-        "LCTRL" | "LEFTCTRL" => 29,
-        "LALT" | "LEFTALT" => 56,
-        "GRAVE" => 41,
-        "MINUS" => 12,
-        "EQUAL" => 13,
-        other => {
-            // BTN_LEFT-style names: strip the BTN_ prefix and look the raw
-            // code up in the small well-known table.
-            let bare = other.strip_prefix("BTN_").unwrap_or(other);
-            match bare {
-                "LEFT" => 272,
-                "RIGHT" => 273,
-                "MIDDLE" => 274,
-                _ => anyhow::bail!(
-                    "unknown key {arg:?} (use a decimal evdev code or a name like A, KEY_A, BTN_LEFT)"
-                ),
-            }
-        }
-    };
-    Ok(code)
-}
-
-/// Parse a Mapping action argument: `key <k>`, `click <b>`, `macro <id>`, or
-/// `none`.
-fn parse_action(arg: &str) -> anyhow::Result<MappingAction> {
-    let (kind, rest) = arg
-        .split_once(' ')
-        .map(|(k, r)| (k, r.trim()))
-        .unwrap_or((arg, ""));
-    match kind.to_ascii_lowercase().as_str() {
-        "key" => {
-            let code = parse_key(rest)?;
-            Ok(MappingAction::Key { code })
-        }
-        "click" => {
-            let button = parse_key(rest)?;
-            Ok(MappingAction::Click { button })
-        }
-        "macro" => {
-            if rest.is_empty() {
-                anyhow::bail!("usage: mapping set <key> macro <macro-id>");
-            }
-            Ok(MappingAction::Macro {
-                id: rest.to_string(),
-            })
-        }
-        "none" => Ok(MappingAction::None),
-        other => anyhow::bail!(
-            "unknown action {other:?} (use `key <k>`, `click <b>`, `macro <id>`, or `none`)"
-        ),
-    }
-}
-
-/// Render a [`MappingAction`] for the CLI listing.
-fn format_action(action: &MappingAction) -> String {
-    match action {
-        MappingAction::Key { code } => format!("key {code}"),
-        MappingAction::Click { button } => format!("click {button}"),
-        MappingAction::Macro { id } => format!("macro {id}"),
-        MappingAction::None => "none".into(),
-    }
-}
+// The argument parsers (`parse_key`, `parse_action`, `format_action`,
+// `parse_macro_steps`) live in `hidra_core::config::parse` since ticket #20 —
+// the Core's D-Bus edit methods share the exact grammar the CLI accepts.
 
 /// `hidra mapping <set|list|remove> [key] [action]` — the active Profile's
 /// standard-key remap table (host-side capture, ticket #16). Stored in the
@@ -852,7 +774,7 @@ fn macro_cmd(sub: Option<&str>, id: Option<&str>, steps: Option<&str>) -> anyhow
                     "usage: hidra macro add <id> <steps>  (steps: `press|release:<code>[@<delay-ms>]`, comma-separated)"
                 );
             };
-            let actions = parse_macro_steps(steps)?;
+            let actions = hidra_core::config::parse::parse_macro_steps(steps)?;
             let mut profile = manager.active()?;
             let n = actions.len();
             profile.macros.insert(id.to_string(), Macro { actions });
@@ -911,41 +833,6 @@ fn macro_cmd(sub: Option<&str>, id: Option<&str>, steps: Option<&str>) -> anyhow
         ),
     }
     Ok(())
-}
-
-/// Parse a Macro's steps string (`press:30,release:30@80,…`) into actions.
-fn parse_macro_steps(steps: &str) -> anyhow::Result<Vec<MacroAction>> {
-    steps
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|step| {
-            let (kind, rest) = step.split_once(':').ok_or_else(|| {
-                anyhow::anyhow!("bad step {step:?} (use `press|release:<code>[@<delay-ms>]`)")
-            })?;
-            let kind = match kind.to_ascii_lowercase().as_str() {
-                "press" => MacroActionKind::Press,
-                "release" => MacroActionKind::Release,
-                other => anyhow::bail!("bad step kind {other:?} (use `press` or `release`)"),
-            };
-            let (code_part, delay_part) = match rest.split_once('@') {
-                Some((c, d)) => (c, Some(d)),
-                None => (rest, None),
-            };
-            let code = parse_key(code_part)?;
-            let delay_ms = match delay_part {
-                Some(d) => d
-                    .parse::<u32>()
-                    .map_err(|_| anyhow::anyhow!("bad delay {d:?} in step {step:?}"))?,
-                None => 0,
-            };
-            Ok(MacroAction {
-                kind,
-                code,
-                delay_ms,
-            })
-        })
-        .collect()
 }
 
 /// `hidra capture` — the host-side capture daemon path (ticket #16,

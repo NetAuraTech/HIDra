@@ -321,12 +321,24 @@ const EXPECTED_PROXY_METHODS: &[&str] = &[
     "ListDevices",
     "GetConflicts",
     "GetBindings",
+    "GetG502State",
+    "GetOnboardState",
     "CreateProfile",
     "RenameProfile",
     "DuplicateProfile",
     "DeleteProfile",
     "SetActiveProfile",
     "SetProfileBindings",
+    "SetDpi",
+    "SetPollingRate",
+    "SetHiresWheel",
+    "SetButtonMapping",
+    "ClearButtonMapping",
+    "SetStandardMapping",
+    "ClearStandardMapping",
+    "AddMacro",
+    "DeleteMacro",
+    "SetMacroSteps",
     "Quit",
 ];
 
@@ -439,13 +451,21 @@ async fn the_served_surface_exposes_every_method_the_ui_proxy_expects() {
     core_proxy.list_devices().await.expect("ListDevices");
     core_proxy.get_conflicts().await.expect("GetConflicts");
     core_proxy.get_bindings().await.expect("GetBindings");
-    // Edit side: exercise one lifecycle call (CreateProfile) so the edit
-    // methods are proven over the wire too; the rest are asserted by name
-    // in the introspection above.
+    core_proxy.get_g502_state().await.expect("GetG502State");
+    core_proxy
+        .get_onboard_state()
+        .await
+        .expect("GetOnboardState");
+    // Edit side: exercise one lifecycle call (CreateProfile) and one G502 X
+    // edit (SetDpi) so both edit families are proven over the wire too; the
+    // rest are asserted by name in the introspection above.
     core_proxy
         .create_profile("Surface")
         .await
         .expect("CreateProfile");
+    // SetDpi on a store with no Devices wired: the push is a no-op (nothing
+    // to push to) — the call succeeding proves the edit method is wired.
+    core_proxy.set_dpi(3200).await.expect("SetDpi");
     // Last: Quit — the one method whose effect is observable (the exit is
     // the daemon's contract; here only the successful call is checked).
     core_proxy.quit().await.expect("Quit");
@@ -476,4 +496,206 @@ fn assert_device_dpi(
         expected,
         "the pushed DPI landed on the Device"
     );
+}
+
+/// End-to-end G502 X tab (ticket #20, issue #20 acceptance): every edit the
+/// tab performs over the wire **lands on the Device** (re-read of the fake's
+/// cells), the **read-only on-board panel** reports the fixture's mode +
+/// profile list, and an **offline Device** turns a device-facing edit into an
+/// error (the UI's toast path — the edit persists, the push fails). The Core
+/// serves its real D-Bus API on a private bus wired over `FakeDevice`s
+/// through the shared `ActivationRuntime` — the same seam the daemon's
+/// edit-side methods push through (ADR-0004).
+#[tokio::test]
+async fn g502x_tab_edits_reach_the_device_over_dbus() {
+    let Some(bus) = PrivateBus::start() else {
+        eprintln!("SKIP: dbus-daemon not available");
+        return;
+    };
+
+    // The Config store + the runtime over one G502 X fake (the push surface;
+    // the fixture holds DPI 2400 / rate 1 ms / hires on / On-Board mode).
+    let cfg_root = tmp_dir("g502-cfg");
+    let runtime = Arc::new(std::sync::Mutex::new(
+        hidra_core::profiles::ActivationRuntime::new(
+            &cfg_root,
+            vec![Box::new(hidra_core::device::FakeDevice::g502x())],
+        ),
+    ));
+
+    // Server: the Core API wired through the runtime, served on the private
+    // bus (`serve` claims the name before returning).
+    let server_addr = bus.address.clone();
+    let cfg_for_server = cfg_root.clone();
+    let runtime_for_server = Arc::clone(&runtime);
+    let server = tokio::spawn(async move {
+        let api = hidra_core::db::CoreApi::new(&cfg_for_server).with_runtime(runtime_for_server);
+        let conn = hidra_core::db::serve(api, Some(&server_addr))
+            .await
+            .expect("serve claims the bus name");
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        drop(conn);
+    });
+
+    // Client: the REAL UI proxy against the Core.
+    let client = zbus::connection::Builder::address(bus.address.as_str())
+        .build()
+        .await
+        .expect("client connection");
+    // Wait for the server task to claim the bus name (the `Type=dbus`
+    // contract — `serve` returns only once the name is owned; the first
+    // method call below must not race that).
+    let fdo = DBusProxy::new(&client).await.expect("fdo proxy");
+    let make_name = || zbus::names::BusName::try_from(BUS_NAME).unwrap();
+    for _ in 0..100 {
+        if fdo.name_has_owner(make_name()).await.unwrap_or(false) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        fdo.name_has_owner(make_name()).await.unwrap(),
+        "Core did not claim {BUS_NAME}"
+    );
+    let proxy = hidra_ui::Hidra1Proxy::new(&client)
+        .await
+        .expect("Hidra1 proxy");
+
+    // The read side over the wire: the tab's state (Default Profile seeded:
+    // DPI 850 / 1 ms / hires off / empty tables) + the on-board panel
+    // (fixture: On-Board mode, two named profiles).
+    let g502 = proxy.get_g502_state().await.expect("GetG502State");
+    assert_eq!(g502.dpi, 850, "the stored DPI reads over the wire");
+    assert_eq!(g502.report_rate_ms, 1);
+    assert!(!g502.hires_wheel);
+    assert!(g502.macros.is_empty());
+    let onboard = proxy.get_onboard_state().await.expect("GetOnboardState");
+    assert_eq!(onboard.mode, "onboard", "the mode cell decodes to On-Board");
+    assert_eq!(onboard.profiles.len(), 2);
+    assert_eq!(onboard.profiles[0].name, "Onboard-Default");
+    assert!(onboard.profiles[0].active);
+    assert_eq!(onboard.profiles[1].name, "Onboard-FPS");
+    assert!(!onboard.profiles[1].active);
+
+    // The device-facing edits: each persists through the Config store and
+    // pushes immediately — the fake's cells carry the re-read.
+    proxy.set_dpi(3200).await.expect("SetDpi");
+    assert_device_dpi(&runtime, 3200);
+
+    proxy.set_polling_rate(2).await.expect("SetPollingRate");
+    let rate = fake_cell(&runtime, 0x8060, 0x00);
+    assert_eq!(rate, vec![0x02], "the polling-rate write landed");
+
+    proxy.set_hires_wheel(true).await.expect("SetHiresWheel");
+    let mode = fake_cell(&runtime, 0x2121, 0x01);
+    assert_eq!(
+        mode,
+        vec![0x82, 0x00],
+        "the HiRes wheel write landed (extension flag preserved, resolution bit set)"
+    );
+
+    // The read side confirms the edits round-tripped through the store.
+    let g502 = proxy.get_g502_state().await.expect("GetG502State");
+    assert_eq!(g502.dpi, 3200);
+    assert_eq!(g502.report_rate_ms, 2);
+    assert!(g502.hires_wheel);
+
+    // The firmware-button binding rides the standing re-arm (binding-gated):
+    // the spy mapping write lands on the fake, and the read side echoes the
+    // binding back.
+    proxy
+        .set_button_mapping(1, "key", "A")
+        .await
+        .expect("SetButtonMapping");
+    let g502 = proxy.get_g502_state().await.expect("GetG502State");
+    assert_eq!(g502.firmware.len(), 1);
+    assert_eq!(g502.firmware[0].input, 1);
+    assert_eq!(g502.firmware[0].kind, "key");
+    assert_eq!(g502.firmware[0].arg, "30");
+
+    // The host-side edits persist only (no push): the standard table and the
+    // Macro round-trip through the store.
+    proxy
+        .set_standard_mapping(275, "key", "B")
+        .await
+        .expect("SetStandardMapping");
+    let g502 = proxy.get_g502_state().await.expect("GetG502State");
+    assert_eq!(g502.standard.len(), 1);
+    assert_eq!(g502.standard[0].input, 275);
+    assert_eq!(g502.standard[0].arg, "48");
+
+    let macro_id = proxy.add_macro("Copy Paste").await.expect("AddMacro");
+    assert_eq!(macro_id, "copy-paste");
+    proxy
+        .set_macro_steps(
+            &macro_id,
+            vec![
+                hidra_ui::MacroStep {
+                    kind: "press".into(),
+                    code: 46,
+                    delay_ms: 0,
+                },
+                hidra_ui::MacroStep {
+                    kind: "release".into(),
+                    code: 46,
+                    delay_ms: 80,
+                },
+            ],
+        )
+        .await
+        .expect("SetMacroSteps");
+    let g502 = proxy.get_g502_state().await.expect("GetG502State");
+    assert_eq!(g502.macros.len(), 1);
+    assert_eq!(g502.macros[0].id, "copy-paste");
+    assert_eq!(g502.macros[0].steps.len(), 2);
+    assert_eq!(g502.macros[0].steps[0].kind, "press");
+    assert_eq!(g502.macros[0].steps[1].delay_ms, 80);
+
+    // Offline: a device-facing edit's push fails — the error comes back
+    // (the UI's toast path) while the edit itself persisted.
+    offline(&runtime);
+    let err = proxy
+        .set_dpi(1600)
+        .await
+        .expect_err("the push failed (offline)");
+    assert!(
+        err.to_string().contains("push did not reach the device"),
+        "the offline failure surfaces as a Device error: {err}"
+    );
+    let g502 = proxy.get_g502_state().await.expect("GetG502State");
+    assert_eq!(g502.dpi, 1600, "the edit persisted despite the failed push");
+
+    drop(proxy);
+    drop(client);
+    server.abort();
+    let _ = std::fs::remove_dir_all(&cfg_root);
+}
+
+/// Read one cell of the runtime's G502 X fake (the re-read of a pushed
+/// write — same observable shape as [`assert_device_dpi`], for the other
+/// feature cells).
+fn fake_cell(
+    runtime: &Arc<std::sync::Mutex<hidra_core::profiles::ActivationRuntime>>,
+    feature: u16,
+    register: u8,
+) -> Vec<u8> {
+    let mut rt = runtime.lock().unwrap();
+    let g502 = rt
+        .devices_mut()
+        .iter_mut()
+        .find(|d| d.kind() == hidra_core::device::DeviceKind::G502X)
+        .expect("the G502 X fake is present");
+    g502.read(feature, register)
+        .unwrap_or_else(|e| panic!("the cell ({feature:#06x}, {register:#04x}) reads: {e}"))
+}
+
+/// Take the runtime's G502 X fake offline (the hot-unplug / asleep path).
+fn offline(runtime: &Arc<std::sync::Mutex<hidra_core::profiles::ActivationRuntime>>) {
+    let mut rt = runtime.lock().unwrap();
+    let g502 = rt
+        .devices_mut()
+        .iter_mut()
+        .find(|d| d.kind() == hidra_core::device::DeviceKind::G502X)
+        .expect("the G502 X fake is present");
+    hidra_core::device::Device::set_online(g502.as_mut(), false);
 }

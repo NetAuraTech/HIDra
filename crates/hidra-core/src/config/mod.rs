@@ -24,6 +24,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+pub mod parse;
 pub mod store;
 pub use store::{ConfigStore, StoreError};
 
@@ -109,7 +110,11 @@ pub struct G502XConfig {
     pub dpi: u16,
     /// Report rate in ms (feature `0x8060`).
     pub report_rate: u8,
-    /// Hi-res wheel engaged (feature `0x2121`).
+    /// Hi-res wheel engaged (feature `0x2121`): the "smooth" scrolling mode.
+    /// Defaults to off — the device drifts to its on-board state on every
+    /// re-enumeration, so the Profile's value (re-pushed by every Activation)
+    /// is what the wheel actually runs; "normal" is the safe default and
+    /// smooth scrolling is the user's choice (ticket #20).
     pub hires_wheel: bool,
     /// Standard-button remaps (host-side capture).
     #[serde(default)]
@@ -131,7 +136,9 @@ impl Default for G502XConfig {
         Self {
             dpi: 850,
             report_rate: 1,
-            hires_wheel: true,
+            // "Normal" scrolling is the safe default; smooth (HiRes) is the
+            // user's choice (ticket #20 — see the field doc).
+            hires_wheel: false,
             mappings: Vec::new(),
             firmware_map: Vec::new(),
             slot_map: HashMap::new(),

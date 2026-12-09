@@ -299,7 +299,7 @@ fn class_part(s: &str) -> &str {
 
 /// A Profile name → id slug: lowercase alphanumerics and `-` (runs collapsed,
 /// trimmed). An empty result falls back to `profile` (the caller makes it unique).
-fn slug(name: &str) -> String {
+pub(crate) fn slug(name: &str) -> String {
     let mut out = String::new();
     let mut prev_dash = true; // trims leading dashes
     for c in name.chars() {

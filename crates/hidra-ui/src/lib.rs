@@ -17,8 +17,9 @@
 //!
 //! - [`Hidra1`] — the Core's interface: the read side the UI renders from
 //!   (profiles, active Profile, per-app state, focused app, devices,
-//!   conflicts, Bindings) and the edit side (the Profiles-tab lifecycle +
-//!   the Binding editor's save), each edit persisted by the Core and pushed
+//!   conflicts, Bindings, the G502 X tab's state) and the edit side (the
+//!   Profiles-tab lifecycle, the Binding editor's save, and the G502 X tab's
+//!   edits — ticket #20), each edit persisted by the Core and pushed
 //!   immediately where it is device-facing.
 //! - [`Focus`] — the focus extension's interface (the Binding editor's
 //!   autocomplete source: `GetWindowList`, plus the focused WM_CLASS the
@@ -99,6 +100,102 @@ pub struct BindingInfo {
     pub app_ids: Vec<String>,
 }
 
+/// One remap-table row as the Core reports it (the G502 X tab, ticket #20).
+/// Mirrors `hidra_core::db::ButtonMapping`.
+#[derive(
+    Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, zbus::zvariant::Type,
+)]
+pub struct ButtonMapping {
+    /// The input: a standard button's evdev code or a Button-Spy slot (1..=16).
+    pub input: u16,
+    /// The action kind: `"key"` / `"click"` / `"macro"` / `"none"`.
+    pub kind: String,
+    /// The action's argument (key name/code, Macro id, or `""`).
+    pub arg: String,
+}
+
+/// One entry of the learned Button-Spy slot map. Mirrors
+/// `hidra_core::db::SlotEntry`.
+#[derive(
+    Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, zbus::zvariant::Type,
+)]
+pub struct SlotEntry {
+    /// The Button-Spy slot number (1-based).
+    pub slot: u16,
+    /// The evdev button code the slot is (learned by `hidra discover`).
+    pub button: u16,
+}
+
+/// One Macro step. Mirrors `hidra_core::db::MacroStep`.
+#[derive(
+    Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, zbus::zvariant::Type,
+)]
+pub struct MacroStep {
+    /// `"press"` or `"release"`.
+    pub kind: String,
+    /// The key/button code (evdev `EV_KEY`).
+    pub code: u16,
+    /// Delay before this step, in milliseconds.
+    pub delay_ms: u32,
+}
+
+/// One Macro of the active Profile. Mirrors `hidra_core::db::MacroInfo`.
+#[derive(
+    Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, zbus::zvariant::Type,
+)]
+pub struct MacroInfo {
+    /// The Macro's id (a Mapping references it).
+    pub id: String,
+    /// The ordered steps.
+    pub steps: Vec<MacroStep>,
+}
+
+/// The G502 X tab's read state (the active Profile's stored G502 X
+/// configuration). Mirrors `hidra_core::db::G502State`.
+#[derive(
+    Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, zbus::zvariant::Type,
+)]
+pub struct G502State {
+    /// The stored DPI (400..=25600).
+    pub dpi: u16,
+    /// The stored polling rate in ms (1..=8).
+    pub report_rate_ms: u8,
+    /// Whether the HiRes wheel ("smooth" scrolling) is engaged.
+    pub hires_wheel: bool,
+    /// The standard-button remaps (host-side capture table).
+    pub standard: Vec<ButtonMapping>,
+    /// The firmware-button remaps (Button-Spy slots).
+    pub firmware: Vec<ButtonMapping>,
+    /// The learned Button-Spy slot map (empty until discovery ran).
+    pub slot_map: Vec<SlotEntry>,
+    /// The active Profile's Macros.
+    pub macros: Vec<MacroInfo>,
+}
+
+/// One on-board profile (the read-only panel). Mirrors
+/// `hidra_core::db::OnboardProfile`.
+#[derive(
+    Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, zbus::zvariant::Type,
+)]
+pub struct OnboardProfile {
+    /// The profile's name on the device.
+    pub name: String,
+    /// Whether this is the device's active on-board profile.
+    pub active: bool,
+}
+
+/// The on-board profiles panel's read state (read-only in v1). Mirrors
+/// `hidra_core::db::OnboardState`.
+#[derive(
+    Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, zbus::zvariant::Type,
+)]
+pub struct OnboardState {
+    /// `"onboard"` / `"host"` / `"unknown"`.
+    pub mode: String,
+    /// The device's on-board profile list.
+    pub profiles: Vec<OnboardProfile>,
+}
+
 /// The Core's D-Bus API — the seam every UI surface builds on.
 ///
 /// Read side (the UI renders from these):
@@ -116,6 +213,9 @@ pub struct BindingInfo {
 ///   running (the UI's conflict banner, spec §5).
 /// - [`Self::get_bindings`] — every Binding (Profile ↔ app ids) — the
 ///   Binding editor's chips.
+/// - [`Self::get_g502_state`] / [`Self::get_onboard_state`] — the G502 X
+///   tab's reads (ticket #20): the active Profile's stored G502 X
+///   configuration, and the device's read-only on-board state.
 ///
 /// Edit side (the UI is a pure client — ADR-0004: the Core owns every push;
 /// every edit persists through the Config store and, where it is
@@ -129,6 +229,13 @@ pub struct BindingInfo {
 ///   Devices).
 /// - [`Self::set_profile_bindings`] — the Binding editor's save (multi-app,
 ///   case-insensitive; wildcards refused).
+/// - [`Self::set_dpi`] / [`Self::set_polling_rate`] / [`Self::set_hires_wheel`]
+///   / [`Self::set_button_mapping`] / [`Self::clear_button_mapping`] /
+///   [`Self::set_standard_mapping`] / [`Self::clear_standard_mapping`] /
+///   [`Self::add_macro`] / [`Self::delete_macro`] / [`Self::set_macro_steps`]
+///   — the G502 X tab's edits (ticket #20). The device-facing ones push
+///   immediately; a failed push comes back as an error (the UI's toast) and
+///   is retried on the next change.
 /// - [`Self::quit`] — the tray's / the UI's Quit: the daemon exits cleanly.
 ///
 /// Signals: `ActiveProfileChanged` (the Profiles tab / tray follow the
@@ -147,6 +254,8 @@ pub trait Hidra1 {
     fn list_devices(&self) -> zbus::Result<Vec<DeviceInfo>>;
     fn get_conflicts(&self) -> zbus::Result<Vec<ConflictInfo>>;
     fn get_bindings(&self) -> zbus::Result<Vec<BindingInfo>>;
+    fn get_g502_state(&self) -> zbus::Result<G502State>;
+    fn get_onboard_state(&self) -> zbus::Result<OnboardState>;
 
     fn create_profile(&self, name: &str) -> zbus::Result<ProfileInfo>;
     fn rename_profile(&self, id: &str, name: &str) -> zbus::Result<()>;
@@ -154,6 +263,19 @@ pub trait Hidra1 {
     fn delete_profile(&self, id: &str) -> zbus::Result<()>;
     fn set_active_profile(&self, id: &str) -> zbus::Result<()>;
     fn set_profile_bindings(&self, profile_id: &str, app_ids: Vec<String>) -> zbus::Result<()>;
+
+    // G502 X tab (ticket #20).
+    fn set_dpi(&self, dpi: u16) -> zbus::Result<()>;
+    fn set_polling_rate(&self, ms: u8) -> zbus::Result<()>;
+    fn set_hires_wheel(&self, on: bool) -> zbus::Result<()>;
+    fn set_button_mapping(&self, slot: u16, kind: &str, arg: &str) -> zbus::Result<()>;
+    fn clear_button_mapping(&self, slot: u16) -> zbus::Result<()>;
+    fn set_standard_mapping(&self, button: u16, kind: &str, arg: &str) -> zbus::Result<()>;
+    fn clear_standard_mapping(&self, button: u16) -> zbus::Result<()>;
+    fn add_macro(&self, name: &str) -> zbus::Result<String>;
+    fn delete_macro(&self, id: &str) -> zbus::Result<()>;
+    fn set_macro_steps(&self, id: &str, steps: Vec<MacroStep>) -> zbus::Result<()>;
+
     fn quit(&self) -> zbus::Result<()>;
 
     /// Emitted on every active-Profile switch (payload: the new Profile id).
@@ -230,8 +352,9 @@ impl CoreClient {
     }
 
     /// The read side as one snapshot (the frontend renders the whole UI from
-    /// one call — one round-trip instead of seven): profiles + active id +
-    /// devices + conflicts + Bindings + per-app state + focused app.
+    /// one call — one round-trip instead of nine): profiles + active id +
+    /// devices + conflicts + Bindings + per-app state + focused app + the
+    /// G502 X tab's state + the on-board panel's state.
     pub async fn snapshot(&self) -> zbus::Result<UiSnapshot> {
         let proxy = self.proxy().await?;
         Ok(UiSnapshot {
@@ -242,6 +365,8 @@ impl CoreClient {
             bindings: proxy.get_bindings().await?,
             per_app: proxy.get_per_app_state().await?,
             focused_app: proxy.get_focused_app().await?,
+            g502: proxy.get_g502_state().await?,
+            onboard: proxy.get_onboard_state().await?,
         })
     }
 }
@@ -269,6 +394,12 @@ pub struct UiSnapshot {
     pub per_app: (bool, String),
     /// The last focused WM_CLASS (`""` before the first focus event).
     pub focused_app: String,
+    /// The G502 X tab's read state (ticket #20): the active Profile's stored
+    /// DPI / polling rate / HiRes wheel / mappings / slot map / Macros.
+    pub g502: G502State,
+    /// The on-board panel's read state (ticket #20): the device's mode and
+    /// read-only profile list.
+    pub onboard: OnboardState,
 }
 
 /// The focus extension's autocomplete source, degrading to an empty list when
@@ -304,6 +435,13 @@ mod tests {
         _assert_is_dbus_type::<DeviceInfo>();
         _assert_is_dbus_type::<ConflictInfo>();
         _assert_is_dbus_type::<BindingInfo>();
+        _assert_is_dbus_type::<ButtonMapping>();
+        _assert_is_dbus_type::<SlotEntry>();
+        _assert_is_dbus_type::<MacroStep>();
+        _assert_is_dbus_type::<MacroInfo>();
+        _assert_is_dbus_type::<G502State>();
+        _assert_is_dbus_type::<OnboardProfile>();
+        _assert_is_dbus_type::<OnboardState>();
     }
 
     #[test]
@@ -446,12 +584,31 @@ mod tests {
                 drop(p.list_devices());
                 drop(p.get_conflicts());
                 drop(p.get_bindings());
+                drop(p.get_g502_state());
+                drop(p.get_onboard_state());
                 drop(p.create_profile("x"));
                 drop(p.rename_profile("x", "y"));
                 drop(p.duplicate_profile("x"));
                 drop(p.delete_profile("x"));
                 drop(p.set_active_profile("x"));
                 drop(p.set_profile_bindings("x", vec!["a".to_string()]));
+                drop(p.set_dpi(2400));
+                drop(p.set_polling_rate(2));
+                drop(p.set_hires_wheel(true));
+                drop(p.set_button_mapping(3, "key", "A"));
+                drop(p.clear_button_mapping(3));
+                drop(p.set_standard_mapping(272, "key", "B"));
+                drop(p.clear_standard_mapping(272));
+                drop(p.add_macro("x"));
+                drop(p.delete_macro("x"));
+                drop(p.set_macro_steps(
+                    "x",
+                    vec![MacroStep {
+                        kind: "press".to_string(),
+                        code: 30,
+                        delay_ms: 0,
+                    }],
+                ));
                 drop(p.quit());
             };
             let _ = p;

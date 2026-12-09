@@ -105,6 +105,49 @@ fn firmware_cell(version: &str) -> Vec<u8> {
     bytes
 }
 
+/// Encode an on-board profile list into the **fixture cell** for ONBOARD
+/// PROFILES (`0x8100`) fn `0x50`.
+///
+/// This is a **fixture-level encoding, not the real wire layout**: the device's
+/// real on-board memory is a CRC-protected block structure decoded on hardware
+/// in T13. The fake only needs a stable, documented shape so the UI's read-only
+/// onboard panel has something honest to render against the fake.
+///
+/// Layout: `[count: u8, then per profile: (name_len: u8, name: UTF-8 bytes,
+/// active: u8)]` — `active` is `1` for the active on-board profile, `0`
+/// otherwise.
+fn onboard_profiles_cell(profiles: &[(&str, bool)]) -> Vec<u8> {
+    let mut bytes = vec![profiles.len() as u8];
+    for (name, active) in profiles {
+        bytes.push(name.len() as u8);
+        bytes.extend_from_slice(name.as_bytes());
+        bytes.push(u8::from(*active));
+    }
+    bytes
+}
+
+/// Decode the fixture on-board profile list cell (see [`onboard_profiles_cell`]).
+/// Returns `None` when the cell is absent or malformed (the UI then shows an
+/// empty list — the panel degrades, never crashes).
+pub fn decode_onboard_profiles(cell: &[u8]) -> Option<Vec<(String, bool)>> {
+    let count = *cell.first()? as usize;
+    let mut rest = &cell[1..];
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        let name_len = *rest.first()? as usize;
+        rest = &rest[1..];
+        if rest.len() < name_len + 1 {
+            return None;
+        }
+        let name = std::str::from_utf8(&rest[..name_len]).ok()?.to_string();
+        rest = &rest[name_len..];
+        let active = *rest.first()? != 0;
+        rest = &rest[1..];
+        out.push((name, active));
+    }
+    Some(out)
+}
+
 impl FakeDevice {
     /// Build a G502 X Plus fake seeded from the real solaar dump
     /// (serial `7C61EB01`, battery 86%, DPI saved 850 / current 2400, hires
@@ -129,6 +172,16 @@ impl FakeDevice {
         cells.insert((feature::REPORT_RATE, register::REPORT_RATE), vec![0x01]); // 1 ms
         cells.insert((feature::HIRES_WHEEL, 0x01), vec![0x80, 0x00]); // hires mode on
         cells.insert((feature::ONBOARD_PROFILES, 0x00), vec![0x01]); // On-Board active
+        // ONBOARD PROFILES fn 0x50 — the device's on-board profile list, in
+        // the **fixture encoding** documented on `onboard_profiles_cell`:
+        // `[count, (name_len, name bytes, active)*]`. The real memory layout
+        // (CRC-protected blocks) is decoded on hardware in T13; this cell lets
+        // the UI's read-only onboard panel exercise its read path against the
+        // fake.
+        cells.insert(
+            (feature::ONBOARD_PROFILES, 0x50),
+            onboard_profiles_cell(&[("Onboard-Default", true), ("Onboard-FPS", false)]),
+        );
         Self {
             kind: DeviceKind::G502X,
             serial: "7C61EB01".into(),
@@ -340,6 +393,25 @@ mod tests {
             d.write(feature::ADJUSTABLE_DPI, register::DPI_CURRENT, &[1, 9])
                 .is_err()
         );
+    }
+
+    #[test]
+    fn g502x_fixture_carries_the_onboard_profile_list() {
+        // The fake seeds the on-board profile list (fixture encoding) so the
+        // UI's read-only onboard panel has data to render.
+        let mut d = FakeDevice::g502x();
+        let cell = d.read(feature::ONBOARD_PROFILES, 0x50).unwrap();
+        let profiles = crate::device::fake::decode_onboard_profiles(&cell).unwrap();
+        assert_eq!(
+            profiles,
+            vec![
+                ("Onboard-Default".to_string(), true),
+                ("Onboard-FPS".to_string(), false),
+            ]
+        );
+        // A malformed / short cell degrades to None (the panel shows an empty
+        // list, never panics).
+        assert!(crate::device::fake::decode_onboard_profiles(&[0x05, 0x02]).is_none());
     }
 
     #[test]
