@@ -316,17 +316,119 @@ mod tests {
         assert_eq!(hidra_ext::FOCUS_GET_METHOD, "GetFocusedWmClass");
     }
 
+    /// A temporary directory unique to this test process (mirrors the
+    /// `hidra-core` D-Bus integration test's helper).
+    fn tmp_dir() -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static SEQ: AtomicU32 = AtomicU32::new(0);
+        let mut p = std::env::temp_dir();
+        p.push(format!(
+            "hidra-ui-bustest-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    /// A private session bus on its own socket — isolated from any system or
+    /// user bus in the environment, so the degradation test behaves the same
+    /// whether or not the machine has a session bus (CI runners do, minimal
+    /// sandboxes do not).
+    struct PrivateBus {
+        address: String,
+        child: std::process::Child,
+        dir: std::path::PathBuf,
+    }
+
+    impl PrivateBus {
+        fn start() -> Option<Self> {
+            let dir = tmp_dir();
+            let sock = dir.join("bus.sock");
+            let address = format!("unix:path={}", sock.display());
+            let mut child = std::process::Command::new("dbus-daemon")
+                .args(["--session", &format!("--address={address}"), "--nofork"])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .ok()?;
+
+            // Wait for the socket to appear.
+            for _ in 0..100 {
+                if sock.exists() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            if !sock.exists() {
+                let _ = child.kill();
+                return None;
+            }
+            Some(Self {
+                address,
+                child,
+                dir,
+            })
+        }
+    }
+
+    impl Drop for PrivateBus {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
     #[tokio::test]
     async fn the_client_degrades_when_the_core_is_unreachable() {
-        // No session bus in the test environment: every call must surface an
-        // error (the frontend shows it), never panic (spec §6: nothing
-        // crashes, nothing is silent).
+        // The test environment must not decide the outcome: a private, empty
+        // `dbus-daemon` stands in for the session bus, whatever the ambient
+        // environment is (a CI runner has a real session bus, a minimal
+        // sandbox has none — both must take the same path).
+        let Some(bus) = PrivateBus::start() else {
+            eprintln!("SKIP: dbus-daemon not available");
+            return;
+        };
+        let prev = std::env::var("DBUS_SESSION_BUS_ADDRESS").ok();
+        // Edition 2024: `set_var` is unsafe (it races with other threads);
+        // this is the only test in the crate that touches the bus, and the
+        // other tests never read the environment, so the mutation is contained.
+        unsafe { std::env::set_var("DBUS_SESSION_BUS_ADDRESS", &bus.address) };
+
+        // Bus reachable but empty: no Core owns its name, so the connection
+        // succeeds while every method call surfaces an error (the frontend
+        // shows it), never panics (spec §6: nothing crashes, nothing is
+        // silent).
         let client = CoreClient::new();
-        assert!(client.connection().await.is_err());
+        assert!(client.connection().await.is_ok());
         assert!(client.snapshot().await.is_err());
+
         // The autocomplete source degrades to an empty list (the editor still
         // accepts manual entries).
         assert!(window_list().await.is_empty());
+
+        // And the bus itself unreachable (no session bus, Core down): the
+        // connection error is surfaced, never a panic.
+        let dead =
+            std::env::temp_dir().join(format!("hidra-ui-no-such-bus-{}", std::process::id()));
+        unsafe {
+            std::env::set_var(
+                "DBUS_SESSION_BUS_ADDRESS",
+                format!("unix:path={}", dead.display()),
+            );
+        }
+        let dead_client = CoreClient::new();
+        assert!(dead_client.connection().await.is_err());
+        assert!(dead_client.snapshot().await.is_err());
+
+        // Leave the environment exactly as we found it.
+        match prev {
+            Some(value) => unsafe { std::env::set_var("DBUS_SESSION_BUS_ADDRESS", value) },
+            None => unsafe { std::env::remove_var("DBUS_SESSION_BUS_ADDRESS") },
+        }
+        drop(bus);
     }
 
     #[tokio::test]
