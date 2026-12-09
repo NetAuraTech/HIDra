@@ -137,10 +137,7 @@ async fn set_dpi(client: tauri::State<'_, CoreClient>, dpi: u16) -> Result<(), S
 
 /// Polling-rate edit (1..=8 ms — the 125/250/500/1000 Hz options).
 #[tauri::command]
-async fn set_polling_rate(
-    client: tauri::State<'_, CoreClient>,
-    ms: u8,
-) -> Result<(), String> {
+async fn set_polling_rate(client: tauri::State<'_, CoreClient>, ms: u8) -> Result<(), String> {
     let proxy = client.proxy().await.map_err(fmt_err("set_polling_rate"))?;
     proxy
         .set_polling_rate(ms)
@@ -150,10 +147,7 @@ async fn set_polling_rate(
 
 /// HiRes-wheel toggle ("smooth" scrolling).
 #[tauri::command]
-async fn set_hires_wheel(
-    client: tauri::State<'_, CoreClient>,
-    on: bool,
-) -> Result<(), String> {
+async fn set_hires_wheel(client: tauri::State<'_, CoreClient>, on: bool) -> Result<(), String> {
     let proxy = client.proxy().await.map_err(fmt_err("set_hires_wheel"))?;
     proxy
         .set_hires_wheel(on)
@@ -169,7 +163,10 @@ async fn set_button_mapping(
     kind: String,
     arg: String,
 ) -> Result<(), String> {
-    let proxy = client.proxy().await.map_err(fmt_err("set_button_mapping"))?;
+    let proxy = client
+        .proxy()
+        .await
+        .map_err(fmt_err("set_button_mapping"))?;
     proxy
         .set_button_mapping(slot, &kind, &arg)
         .await
@@ -182,7 +179,10 @@ async fn clear_button_mapping(
     client: tauri::State<'_, CoreClient>,
     slot: u16,
 ) -> Result<(), String> {
-    let proxy = client.proxy().await.map_err(fmt_err("clear_button_mapping"))?;
+    let proxy = client
+        .proxy()
+        .await
+        .map_err(fmt_err("clear_button_mapping"))?;
     proxy
         .clear_button_mapping(slot)
         .await
@@ -198,7 +198,10 @@ async fn set_standard_mapping(
     kind: String,
     arg: String,
 ) -> Result<(), String> {
-    let proxy = client.proxy().await.map_err(fmt_err("set_standard_mapping"))?;
+    let proxy = client
+        .proxy()
+        .await
+        .map_err(fmt_err("set_standard_mapping"))?;
     proxy
         .set_standard_mapping(button, &kind, &arg)
         .await
@@ -211,7 +214,10 @@ async fn clear_standard_mapping(
     client: tauri::State<'_, CoreClient>,
     button: u16,
 ) -> Result<(), String> {
-    let proxy = client.proxy().await.map_err(fmt_err("clear_standard_mapping"))?;
+    let proxy = client
+        .proxy()
+        .await
+        .map_err(fmt_err("clear_standard_mapping"))?;
     proxy
         .clear_standard_mapping(button)
         .await
@@ -229,7 +235,10 @@ async fn add_macro(client: tauri::State<'_, CoreClient>, name: String) -> Result
 #[tauri::command]
 async fn delete_macro(client: tauri::State<'_, CoreClient>, id: String) -> Result<(), String> {
     let proxy = client.proxy().await.map_err(fmt_err("delete_macro"))?;
-    proxy.delete_macro(&id).await.map_err(fmt_err("delete_macro"))
+    proxy
+        .delete_macro(&id)
+        .await
+        .map_err(fmt_err("delete_macro"))
 }
 
 /// Replace a Macro's ordered steps (add / remove / reorder all land here as

@@ -195,3 +195,141 @@ select:focus {
   color: var(--danger);
   font-size: 0.8rem;
 }
+
+/* ---------------------------------------------------------------- G502 X tab */
+
+/* Pane show/hide: the active tab's pane is visible, the others [hidden]. */
+section[hidden] {
+  display: none;
+}
+
+/* Offline device: the whole tab greys out (the badge + hint carry the state;
+   the controls are also disabled by the JS — spec §6 degradation). */
+.greyed {
+  opacity: 0.55;
+  pointer-events: none;
+}
+
+/* Non-intrusive toasts (failed pushes / edit errors): bottom-right stack,
+   fading out after a few seconds (the JS removes them). */
+.toasts {
+  position: fixed;
+  right: 1rem;
+  bottom: 1rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  z-index: 10;
+}
+.toast {
+  background: var(--warn-bg);
+  color: var(--warn-fg);
+  border-radius: 6px;
+  padding: 0.4rem 0.75rem;
+  font-size: 0.85rem;
+  max-width: 22rem;
+  box-shadow: 0 2px 8px rgb(0 0 0 / 25%);
+}
+
+/* The remap tables (standard + firmware buttons). */
+.map-table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 0.25rem 0 0.75rem;
+  font-size: 0.85rem;
+}
+.map-table th {
+  text-align: left;
+  color: var(--fg-dim);
+  font-weight: 500;
+  padding: 0.2rem 0.4rem;
+  border-bottom: 1px solid var(--bg-alt);
+}
+.map-table td {
+  padding: 0.25rem 0.4rem;
+  border-bottom: 1px solid var(--bg-alt);
+  vertical-align: middle;
+}
+.map-table .action-cell {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+}
+.map-table .action-cell select,
+.map-table .action-cell input {
+  font-size: 0.8rem;
+  padding: 0.15rem 0.35rem;
+}
+.map-table .action-cell input {
+  flex: 1;
+  min-width: 4rem;
+}
+.map-table button {
+  font-size: 0.75rem;
+  padding: 0.1rem 0.45rem;
+}
+
+/* DPI presets: one-tap chips under the slider. */
+#dpi-presets .tag {
+  cursor: pointer;
+}
+#dpi-presets .preset-active {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+#dpi-slider {
+  width: 100%;
+  margin: 0.25rem 0 0.35rem;
+}
+
+/* The macro editor: one block per Macro (header + step list + add row). */
+.macro {
+  border: 1px solid var(--bg-alt);
+  border-radius: 6px;
+  padding: 0.5rem 0.6rem;
+  margin: 0.35rem 0 0.6rem;
+}
+.macro .row {
+  margin-bottom: 0.3rem;
+}
+.macro-steps {
+  list-style: none;
+  margin: 0.25rem 0;
+  padding: 0;
+}
+.macro-steps li {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  padding: 0.15rem 0;
+}
+.macro-steps li span {
+  flex: 1;
+}
+.macro-steps button {
+  font-size: 0.75rem;
+  padding: 0.05rem 0.4rem;
+}
+
+/* The on-board panel's list (read-only in v1). */
+.onboard {
+  list-style: none;
+  margin: 0.25rem 0 1rem;
+  padding: 0;
+}
+.onboard li {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.3rem 0.5rem;
+}
+.onboard li .name {
+  flex: 1;
+}
+.onboard li .tag {
+  font-size: 0.7rem;
+  color: var(--fg-dim);
+  border: 1px solid var(--bg-alt);
+  border-radius: 999px;
+  padding: 0 0.5rem;
+}
