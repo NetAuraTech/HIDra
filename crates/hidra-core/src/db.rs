@@ -243,6 +243,15 @@ pub struct CoreApi {
     /// Set when the tray's "Quit" fires: the daemon exits cleanly (the
     /// signal's `Quit` method is the only way to stop the Core from the UI).
     quit: Arc<std::sync::atomic::AtomicBool>,
+    /// Whether the D-Bus edit side pushes over the **real transport** (a live
+    /// hidraw node) instead of the Activation runtime. The runtime's `Device`
+    /// seam has no production backend (only the in-memory fakes implement
+    /// it), so the daemon — which knows real hardware is present — enables
+    /// this so its edits reach the mouse over the same transport path the
+    /// startup Activation drives. The in-process tests leave it `false` (they
+    /// wire `FakeDevice`s through the runtime; the push is proven over a real
+    /// bus in the integration test, not by probing hardware here).
+    real_transport: Arc<std::sync::atomic::AtomicBool>,
     /// The connection `serve` handed the interface (so the plain methods can
     /// emit `ActiveProfileChanged` / `DevicesChanged` — the signal context
     /// only exists inside a served call).
@@ -720,6 +729,7 @@ impl CoreApi {
             devices: Arc::new(Mutex::new(Vec::new())),
             runtime: None,
             quit: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            real_transport: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             connection: Mutex::new(None),
         };
         api.seed_default();
@@ -782,6 +792,7 @@ impl CoreApi {
             devices: Arc::clone(&self.devices),
             runtime: self.runtime.clone(),
             quit: Arc::clone(&self.quit),
+            real_transport: Arc::clone(&self.real_transport),
             connection: Mutex::new(self.connection.lock().unwrap().clone()),
         }
     }
@@ -804,6 +815,16 @@ impl CoreApi {
     #[must_use]
     pub fn per_app_state(&self) -> Arc<Mutex<PerAppState>> {
         Arc::clone(&self.per_app)
+    }
+
+    /// Enable the **real-transport** push path (the daemon calls this once it
+    /// knows real hardware is present): the D-Bus edit side then pushes over
+    /// hidraw directly — the runtime's `Device` seam has no production
+    /// backend, so without this the daemon's edits would persist but never
+    /// reach the mouse. The in-process tests leave it off (hermetic).
+    pub fn set_real_transport(&self, on: bool) {
+        self.real_transport
+            .store(on, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Set the per-app switching state (ticket #18): the daemon sets
@@ -881,23 +902,32 @@ impl CoreApi {
     }
 
     /// The device-facing push of one Profile (ticket #19, the central rule):
-    /// through the shared Activation runtime when the daemon wired one
-    /// (the real path — every trigger shares one device view); a no-op
-    /// otherwise (the in-process tests have no Devices to push to). Best-
-    /// effort per Device: a failure is recorded in the runtime's history and
-    /// retried on the next Activation (ADR-0004) — never fatal to the edit.
+    /// through the **real transport** when the daemon enabled it (a live
+    /// hidraw node is present — the production path, the same transport the
+    /// startup Activation and `hidra profile use` drive); through the shared
+    /// Activation runtime otherwise (the in-process tests wire `FakeDevice`s
+    /// through it). Best-effort per Device: a failure is logged and retried
+    /// on the next Activation (ADR-0004) — never fatal to the edit.
     async fn push_profile(&self, id: &str) -> Result<(), CoreError> {
-        let Some(runtime) = self.runtime.clone() else {
-            return Ok(()); // no Devices wired (tests / headless): nothing to push
-        };
-        // The push is synchronous device I/O; keep it off the D-Bus worker
-        // thread's critical path but still awaited (the UI's ~500 ms
-        // debounce means the next edit lands after this one).
         let profile = {
             let manager = self.manager();
             manager
                 .set_active(id)
                 .map_err(|e| CoreError::Device(e.to_string()))?
+        };
+        // The real transport when the daemon enabled it (production); the
+        // runtime otherwise (tests / headless — no hidraw).
+        if self
+            .real_transport
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            for line in crate::profiles::real::push_profile(&profile).await {
+                eprintln!("hidra-core: {line}");
+            }
+            return Ok(());
+        }
+        let Some(runtime) = self.runtime.clone() else {
+            return Ok(()); // no Devices wired (tests / headless): nothing to push
         };
         let outcome = {
             let mut rt = runtime.lock().unwrap();
@@ -919,14 +949,34 @@ impl CoreApi {
     /// toast — while the edit itself is already persisted (the next Activation
     /// retries it; the write history carries the failure).
     async fn push_profile_strict(&self, id: &str) -> Result<(), CoreError> {
-        let Some(runtime) = self.runtime.clone() else {
-            return Ok(()); // no Devices wired (tests / headless): nothing to push
-        };
         let profile = {
             let manager = self.manager();
             manager
                 .set_active(id)
                 .map_err(|e| CoreError::Device(e.to_string()))?
+        };
+        // The real transport when the daemon enabled it (production): the
+        // per-Device outcomes decide the toast.
+        if self
+            .real_transport
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            let mut failures = Vec::new();
+            for (kind, outcome) in crate::profiles::real::push_profile_strict(&profile).await {
+                if let crate::profiles::real::PushOutcome::Failed(reason) = outcome {
+                    failures.push(format!("{kind:?}: {reason}"));
+                }
+            }
+            if failures.is_empty() {
+                return Ok(());
+            }
+            return Err(CoreError::Device(format!(
+                "push did not reach the device ({}) — retried on the next change",
+                failures.join("; ")
+            )));
+        }
+        let Some(runtime) = self.runtime.clone() else {
+            return Ok(()); // no Devices wired (tests / headless): nothing to push
         };
         let outcome = {
             let mut rt = runtime.lock().unwrap();

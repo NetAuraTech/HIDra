@@ -331,6 +331,23 @@ async fn run() -> anyhow::Result<()> {
         CoreApi::with_focus_state(root.clone(), std::sync::Arc::clone(&focus_state))
             .with_runtime(std::sync::Arc::clone(&focus_runtime)),
     );
+    // The D-Bus edit side pushes over the **real transport** when a live
+    // Device is present (the runtime's `Device` seam has no production
+    // backend — only the in-memory fakes implement it — so without this the
+    // daemon's edits would persist but never reach the mouse). The startup
+    // Activation above already proved the transport works when it pushed;
+    // re-probe here so a headless / CI start (no hidraw) keeps the runtime
+    // path (a no-op there) instead of opening nodes on every edit.
+    if hidra_core::detection::transport::find_live_node(0x4099)
+        .await
+        .is_ok()
+        || hidra_core::detection::transport::find_live_node(0xc33e)
+            .await
+            .is_ok()
+    {
+        api.set_real_transport(true);
+        eprintln!("hidra-core: real-transport push enabled (a live Device is present)");
+    }
     let per_app = api.per_app_state();
     spawn_focus_task(
         root.clone(),
