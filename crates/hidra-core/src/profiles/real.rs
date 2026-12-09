@@ -133,6 +133,86 @@ pub fn device_side_pushes(kind: crate::device::DeviceKind, profile: &Profile) ->
     rearm_pushes(kind, profile)
 }
 
+/// One Device's push outcome over the real transport: `Ok` when every write
+/// for that kind landed (or the Device is simply not present — a skip, not a
+/// failure), `Err(reason)` when a write was attempted and did not confirm.
+pub enum PushOutcome {
+    /// Every write for this Device landed (or it is not present — skipped).
+    Ok,
+    /// A write was attempted and failed / did not read back (the toast path).
+    Failed(String),
+}
+
+/// Push the active Profile over the **real transport**, returning one
+/// [`PushOutcome`] per Device kind that has a v1 push surface. This is the
+/// production counterpart of [`push_profile`] for the D-Bus edit side's
+/// immediate push (ticket #20): unlike the best-effort summary above, the
+/// caller needs to know *whether* the writes reached the device so a failed
+/// push surfaces as the UI's `Device` error (the toast) while the edit stays
+/// persisted (the next Activation retries it — ADR-0004).
+///
+/// A Device that is not present / not live yields `Ok` (a skip, not a
+/// failure): the edit is stored and the next state change retries it.
+pub async fn push_profile_strict(
+    profile: &Profile,
+) -> Vec<(crate::device::DeviceKind, PushOutcome)> {
+    let mut outcomes = Vec::new();
+    // G502 X: DPI, polling rate, HiRes wheel — each write reads back; a
+    // mismatch or a transport error is a failure the UI must show.
+    let mut g502_failures = Vec::new();
+    match transport::set_dpi(profile.g502_x.dpi).await {
+        Ok((written, read_back)) if written == read_back => {}
+        Ok((written, read_back)) => g502_failures.push(format!(
+            "DPI {written} written but read back {read_back} (mismatch)"
+        )),
+        Err(e) => g502_failures.push(format!("DPI push failed ({e})")),
+    }
+    match transport::set_report_rate(profile.g502_x.report_rate).await {
+        Ok((written, read_back)) if written == read_back => {}
+        Ok((written, read_back)) => g502_failures.push(format!(
+            "report rate {written} ms written but read back {read_back} ms (mismatch)"
+        )),
+        Err(e) => g502_failures.push(format!("report rate push failed ({e})")),
+    }
+    match transport::set_hires_wheel(profile.g502_x.hires_wheel).await {
+        Ok((written, read_back)) if written == read_back => {}
+        Ok((written, read_back)) => g502_failures.push(format!(
+            "HiRes wheel {written} written but read back {read_back} (mismatch)"
+        )),
+        Err(e) => g502_failures.push(format!("HiRes wheel push failed ({e})")),
+    }
+    // The device-side remaps re-arm on the same live node (gated by the
+    // engine — a learned map alone pushes nothing; see `rearm`).
+    #[allow(clippy::collapsible_if)]
+    if g502_failures.is_empty() {
+        if let Ok(node) = transport::find_live_node(0x4099).await {
+            let pushes = rearm_pushes(crate::device::DeviceKind::G502X, profile);
+            if let Err(e) = real::rearm_node(&node, &pushes).await {
+                g502_failures.push(format!("device-side remap re-arm failed ({e})"));
+            }
+        }
+    }
+    outcomes.push((
+        crate::device::DeviceKind::G502X,
+        if g502_failures.is_empty() {
+            PushOutcome::Ok
+        } else {
+            PushOutcome::Failed(g502_failures.join("; "))
+        },
+    ));
+    // G915: the G-key divert re-arm (unconditional — its state cannot be read
+    // back). A not-present Device is a skip, not a failure.
+    if let Ok(node) = transport::find_live_node(0xc33e).await {
+        let pushes = rearm_pushes(crate::device::DeviceKind::G915, profile);
+        let outcome = match real::rearm_node(&node, &pushes).await {
+            Ok(()) => PushOutcome::Ok,
+            Err(e) => PushOutcome::Failed(format!("G-key divert re-arm failed ({e})")),
+        };
+        outcomes.push((crate::device::DeviceKind::G915, outcome));
+    }
+    outcomes
+}
+
 /// The spy push set of the active Profile (the CLI's `hidra button list`
 /// shows the device-side mapping this produces).
 #[must_use]
