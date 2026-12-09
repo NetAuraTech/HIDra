@@ -136,7 +136,9 @@ impl Default for G502XConfig {
         Self {
             dpi: 850,
             report_rate: 1,
-            hires_wheel: true,
+            // "Normal" scrolling is the safe default; smooth (HiRes) is the
+            // user's choice (ticket #20 — see the field doc).
+            hires_wheel: false,
             mappings: Vec::new(),
             firmware_map: Vec::new(),
             slot_map: HashMap::new(),
