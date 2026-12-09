@@ -120,10 +120,17 @@ pub async fn watchdog_loop() {
     tick.tick().await;
     loop {
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => break,
+            _ = watchdog_signal() => break,
             _ = tick.tick() => sd_notify("WATCHDOG=1\n"),
         }
     }
+}
+
+/// The stop signal: SIGINT (Ctrl-C from a plain shell). The tray's / the
+/// UI's "Quit" (ticket #19) is a separate flag the daemon's run loop polls —
+/// systemd's stop path stays `Restart=`-safe.
+pub async fn watchdog_signal() {
+    let _ = tokio::signal::ctrl_c().await;
 }
 
 #[cfg(test)]

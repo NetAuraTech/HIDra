@@ -105,6 +105,15 @@ impl ActivationRuntime {
         self.run_active()
     }
 
+    /// Push **one given Profile** to the present Devices (ticket #19 — the
+    /// D-Bus edit side's immediate push, the central rule: no Apply button).
+    /// Unlike [`Self::activate_on_startup`] this does not re-read the active
+    /// Profile — the caller (the Core's D-Bus API) already persisted and
+    /// resolved it, and the push is the same idempotent engine run.
+    pub fn push_profile_now(&mut self, profile: &Profile) -> ActivationOutcome {
+        self.push(profile)
+    }
+
     /// Replace the present Devices (a hot-plug / hot-unplug) and re-Activate.
     pub fn set_devices(&mut self, devices: Vec<Box<dyn Device>>) -> ActivationOutcome {
         self.devices = devices;

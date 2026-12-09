@@ -41,6 +41,16 @@ hidra-ext = { path = "../hidra-ext" }
 # returns an `async_channel::Receiver`; named here so the transport can hand it
 # to the CLI without re-exporting it through the protocol crate).
 async-channel = "2.5"
+# The Core-side tray (ticket #19): a permanent StatusNotifierItem owned by the
+# Core's D-Bus service (it survives UI close — the Core owns it). Pure Rust
+# (zbus-based); behind the `tray` feature so headless builds (CI, containers)
+# stay dependency-light. The sandbox's session bus has no StatusNotifier host,
+# so the tray degrades to a logged no-op there (host verification in the PR).
+ksni = { version = "0.3", optional = true, default-features = false, features = ["tokio"] }
+
+[features]
+default = ["tray"]
+tray = ["dep:ksni"]
 
 [dev-dependencies]
 hidra-ui = { path = "../hidra-ui" }

@@ -1,0 +1,25 @@
+[package]
+name = "hidra-app"
+description = "HIDra UI — the Tauri shell binary (ticket #19): the Profiles tab + Binding editor over the hidra-ui D-Bus client seam, single-instance via D-Bus hand-off. A pure D-Bus client of the Core (ADR-0001): it never touches devices."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "hidra-app"
+path = "src/main.rs"
+
+[dependencies]
+hidra-ui = { path = "../hidra-ui" }
+tauri.workspace = true
+tauri-plugin-single-instance.workspace = true
+tokio.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+zbus.workspace = true
+
+[build-dependencies]
+tauri-build = { version = "2.8", features = [] }

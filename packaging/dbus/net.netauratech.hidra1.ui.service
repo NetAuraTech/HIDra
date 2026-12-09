@@ -1,0 +1,4 @@
+[D-Bus Service]
+Name=net.netauratech.hidra1.ui
+Exec=/usr/bin/hidra-app
+Comment=HIDra UI (Profiles + Bindings; pure D-Bus client of the Core)

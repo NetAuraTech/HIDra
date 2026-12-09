@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <title>HIDra</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <header>
+      <h1>HIDra</h1>
+      <span id="core-status" class="badge">connecting…</span>
+    </header>
+
+    <!-- Conflict / degradation banner (read-only; full error states are T11) -->
+    <div id="banners" class="banners"></div>
+
+    <nav>
+      <button id="tab-profiles" class="tab active" type="button">Profiles</button>
+    </nav>
+
+    <main>
+      <section id="pane-profiles">
+        <div class="row">
+          <h2>Profiles</h2>
+          <button id="btn-create" type="button">New…</button>
+        </div>
+        <ul id="profile-list" class="profiles"></ul>
+
+        <div class="row">
+          <h2>Bindings</h2>
+          <select id="binding-profile"></select>
+        </div>
+        <p class="hint">
+          Apps that switch to this Profile. Autocomplete comes from the open
+          windows (focus extension); you can also type a WM_CLASS manually.
+        </p>
+        <div class="row">
+          <input
+            id="binding-input"
+            type="text"
+            placeholder="WM_CLASS (e.g. firefox)"
+            list="app-suggestions"
+            autocomplete="off"
+          />
+          <datalist id="app-suggestions"></datalist>
+          <button id="btn-add-binding" type="button">Add</button>
+        </div>
+        <ul id="binding-chips" class="chips"></ul>
+        <p class="hint">Changes apply immediately (≈500 ms debounce) — no Apply button.</p>
+      </section>
+
+      <section id="pane-devices">
+        <div class="row"><h2>Devices</h2></div>
+        <ul id="device-list" class="devices"></ul>
+      </section>
+    </main>
+
+    <script src="app.js"></script>
+  </body>
+</html>
