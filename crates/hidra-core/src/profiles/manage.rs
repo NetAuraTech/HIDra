@@ -13,7 +13,7 @@
 //!   app matches a Binding (case-insensitive exact on the class part) → that
 //!   Profile; no match → the Default Profile.
 
-use crate::config::{ConfigStore, Profile, StoreError};
+use crate::config::{Binding, ConfigStore, Profile, StoreError};
 
 /// A Profile as the CLI / UI lists it: identity + the default/active flags.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -159,6 +159,89 @@ impl ProfileManager {
         global.active_profile = id.to_string();
         self.store.save_global(&global)?;
         Ok(profile)
+    }
+
+    /// Rename a Profile: the display name changes, the stable id does not
+    /// (the id is the file name and the Bindings' key). An empty name is
+    /// refused ([`StoreError::InvalidName`]).
+    pub fn rename(&self, id: &str, name: &str) -> Result<Profile, StoreError> {
+        self.ensure_seeded()?;
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(StoreError::InvalidName(name.to_string()));
+        }
+        let mut profile = self.load_existing(id)?;
+        profile.name = name.to_string();
+        self.store.save_profile(&profile)?;
+        Ok(profile)
+    }
+
+    /// Duplicate a Profile: a new Profile with the source's full content
+    /// (device values, macros) and a fresh id (`<source>-copy`, `-copy-2`,
+    /// … when taken). The Default Profile can be duplicated (it stays the
+    /// Default); the copy is never default.
+    pub fn duplicate(&self, id: &str) -> Result<Profile, StoreError> {
+        self.ensure_seeded()?;
+        let source = self.load_existing(id)?;
+        let base = format!("{}-copy", slug(&source.name));
+        let mut new_id = base.clone();
+        let mut n = 2;
+        while self.store.profile_ids()?.contains(&new_id) {
+            new_id = format!("{base}-{n}");
+            n += 1;
+        }
+        let mut copy = source.clone();
+        copy.id = new_id;
+        copy.name = format!("{} (copy)", source.name);
+        copy.is_default = false;
+        self.store.save_profile(&copy)?;
+        Ok(copy)
+    }
+
+    /// Every Binding in the global config (Profile ↔ app ids), in store order.
+    pub fn bindings(&self) -> Result<Vec<Binding>, StoreError> {
+        self.ensure_seeded()?;
+        Ok(self.store.load_global()?.bindings)
+    }
+
+    /// Replace the Bindings bound to `profile_id` with `app_ids` (a multi-app
+    /// Binding; empty `app_ids` removes the Profile's Bindings). Persisted in
+    /// the global config — the source of truth (ADR-0004).
+    pub fn set_bindings(
+        &self,
+        profile_id: &str,
+        app_ids: &[String],
+    ) -> Result<Vec<Binding>, StoreError> {
+        self.ensure_seeded()?;
+        // The bound Profile must exist (an orphan Binding could never resolve).
+        self.load_existing(profile_id)?;
+        let mut global = self.store.load_global()?;
+        global.bindings.retain(|b| b.profile_id != profile_id);
+        if !app_ids.is_empty() {
+            // Deduplicate case-insensitively (the match is case-insensitive;
+            // two entries differing only in case would be dead weight).
+            let mut seen: Vec<String> = Vec::new();
+            let mut unique = Vec::new();
+            for app in app_ids {
+                let app = app.trim();
+                if app.is_empty() || app.contains('*') || app.contains('?') {
+                    // No wildcards in v1 (spec §6); empty entries are dropped.
+                    continue;
+                }
+                if !seen.iter().any(|s| s.eq_ignore_ascii_case(app)) {
+                    seen.push(app.to_string());
+                    unique.push(app.to_string());
+                }
+            }
+            if !unique.is_empty() {
+                global.bindings.push(Binding {
+                    profile_id: profile_id.to_string(),
+                    app_ids: unique,
+                });
+            }
+        }
+        self.store.save_global(&global)?;
+        Ok(global.bindings)
     }
 
     /// The active Profile (persisted in the global config).
@@ -387,6 +470,80 @@ mod tests {
         );
         // No focus at all → the Default Profile.
         assert_eq!(m.resolve_for_focus(None).unwrap().id, DEFAULT_PROFILE_ID);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rename_changes_the_name_and_keeps_the_id() {
+        let root = tmp_root("rename");
+        let m = ProfileManager::open(&root);
+        m.create("Work").unwrap();
+        let renamed = m.rename("work", "Office & Co").unwrap();
+        assert_eq!(renamed.id, "work", "the id is stable");
+        assert_eq!(renamed.name, "Office & Co");
+        // The rename survived a reopen (the store is the source of truth).
+        let reopened = ProfileManager::open(&root);
+        assert_eq!(reopened.list().unwrap()[1].name, "Office & Co");
+        // An empty name is refused.
+        assert!(matches!(
+            m.rename("work", "   ").unwrap_err(),
+            StoreError::InvalidName(_)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn duplicate_copies_the_content_under_a_fresh_id() {
+        let root = tmp_root("duplicate");
+        let m = ProfileManager::open(&root);
+        m.create("Gaming").unwrap();
+        {
+            let mut p = m.store().load_profile("gaming").unwrap();
+            p.g502_x.dpi = 6400;
+            m.store().save_profile(&p).unwrap();
+        }
+        let copy = m.duplicate("gaming").unwrap();
+        assert_eq!(copy.id, "gaming-copy");
+        assert_eq!(copy.name, "Gaming (copy)");
+        assert!(!copy.is_default);
+        assert_eq!(copy.g502_x.dpi, 6400, "the full content is copied");
+        // A second duplicate gets a numeric suffix; the Default can be duplicated.
+        let copy2 = m.duplicate("gaming").unwrap();
+        assert_eq!(copy2.id, "gaming-copy-2");
+        let def = m.duplicate("default").unwrap();
+        assert_eq!(def.id, "default-copy");
+        assert!(!def.is_default, "the copy is never the Default");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn binding_crud_replaces_a_profiles_bindings() {
+        let root = tmp_root("bindingcrud");
+        let m = ProfileManager::open(&root);
+        m.create("Gaming").unwrap();
+        // Set a multi-app Binding.
+        let bindings = m
+            .set_bindings("gaming", &["steam".into(), "Citra".into()])
+            .unwrap();
+        assert_eq!(bindings.len(), 1);
+        assert_eq!(bindings[0].profile_id, "gaming");
+        assert_eq!(bindings[0].app_ids, vec!["steam", "Citra"]);
+        // Case-insensitive duplicates are dropped; wildcards are refused.
+        let bindings = m
+            .set_bindings("gaming", &["STEAM".into(), "ste".into(), "a*b".into()])
+            .unwrap();
+        assert_eq!(bindings[0].app_ids, vec!["STEAM", "ste"], "dedup keeps the first case variant; wildcards are dropped");
+        // Replacing with an empty list removes the Profile's Bindings.
+        let bindings = m.set_bindings("gaming", &[]).unwrap();
+        assert!(bindings.is_empty());
+        // An unknown Profile is refused.
+        assert!(matches!(
+            m.set_bindings("nope", &["x".into()]).unwrap_err(),
+            StoreError::NotFound(_)
+        ));
+        // The Bindings survived a reopen (the global config is the source).
+        let reopened = ProfileManager::open(&root);
+        assert!(reopened.bindings().unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&root);
     }
 
