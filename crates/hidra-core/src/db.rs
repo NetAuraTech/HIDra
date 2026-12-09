@@ -230,8 +230,13 @@ pub struct CoreApi {
     /// moves it as the extension's reachability changes.
     per_app: Arc<Mutex<PerAppState>>,
     /// The last known present-Device states (the tray's battery line + the
-    /// UI's offline badge; refreshed by the daemon's device task).
-    devices: Mutex<Vec<DeviceInfo>>,
+    /// UI's offline badge; refreshed by the daemon's device task). Shared
+    /// through an `Arc` so the daemon's scan task and the served interface —
+    /// which `clone_api` hands a *copy* of this struct — read and write the
+    /// same state (a plain `Mutex` would be cloned by value and diverge:
+    /// the scan updated one copy while `ListDevices` read the other,
+    /// permanently empty).
+    devices: Arc<Mutex<Vec<DeviceInfo>>>,
     /// The shared Activation runtime the edit-side methods push through
     /// (ADR-0004: the Core owns every device-facing push; the UI only asks).
     runtime: Option<Arc<Mutex<ProfileRuntime>>>,
@@ -712,7 +717,7 @@ impl CoreApi {
             per_app: Arc::new(Mutex::new(PerAppState::ExtensionRequired {
                 install_hint: String::new(),
             })),
-            devices: Mutex::new(Vec::new()),
+            devices: Arc::new(Mutex::new(Vec::new())),
             runtime: None,
             quit: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             connection: Mutex::new(None),
@@ -774,7 +779,7 @@ impl CoreApi {
             active: Mutex::new(self.active.lock().unwrap().clone()),
             focus: Arc::clone(&self.focus),
             per_app: Arc::clone(&self.per_app),
-            devices: Mutex::new(self.devices.lock().unwrap().clone()),
+            devices: Arc::clone(&self.devices),
             runtime: self.runtime.clone(),
             quit: Arc::clone(&self.quit),
             connection: Mutex::new(self.connection.lock().unwrap().clone()),
@@ -1201,6 +1206,33 @@ mod tests {
     fn store_error_becomes_a_dbus_error() {
         let err = CoreError::from_store(crate::config::StoreError::NotFound("x".into()));
         assert!(matches!(err, CoreError::Config(_)));
+    }
+
+    #[tokio::test]
+    async fn clone_api_shares_the_device_states() {
+        // Regression (host E2E, ticket #20 follow-up): `clone_api` hands the
+        // served interface a *copy* of this struct. Every shared field must
+        // stay shared — `devices` was cloned by value once, so the daemon's
+        // scan task updated its own copy while `ListDevices` read the served
+        // clone's, permanently empty (the UI showed every Device offline).
+        let root = tmp_root("clone-devices");
+        let api = CoreApi::new(&root);
+        let served = api.clone_api();
+
+        // The daemon's device task writes through its handle...
+        api.set_devices(vec![DeviceInfo {
+            kind: "G502 X".into(),
+            serial: "7C61EB01".into(),
+            online: true,
+            battery: "79%".into(),
+        }]);
+
+        // ...and the served interface (what `ListDevices` reads) sees it.
+        let devices = served.list_devices().await.unwrap();
+        assert_eq!(devices.len(), 1, "the clone must share the device state");
+        assert_eq!(devices[0].kind, "G502 X");
+        assert!(devices[0].online);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]
