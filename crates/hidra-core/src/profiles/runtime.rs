@@ -143,9 +143,12 @@ impl ActivationRuntime {
         // The device-side remaps (ticket #17): the G-key divert, the
         // Button-Spy mapping and the host mode all **reset on every
         // re-enumeration**, so every re-Activation re-pushes them — the
-        // divert unconditionally (its state cannot be read back), the spy
-        // mapping and the mode after a replug. Best-effort per Device, like
-        // the profile push itself.
+        // divert unconditionally (its state cannot be read back); the spy
+        // mapping (complete, factory-filled — never 0) and the mode only when
+        // the Profile has an explicit firmware binding (host mode persists
+        // device-side, so an incomplete standing map would silence buttons —
+        // the hardware incident, `crate::remap::rearm`). Best-effort per
+        // Device, like the profile push itself.
         let rearm = rearm_device_side(
             &mut self
                 .devices
@@ -421,8 +424,9 @@ mod tests {
         );
         assert_eq!(
             g502.read(0x8110, 0x04).unwrap(),
-            vec![0, 0, 0, 0, 4],
-            "the learned spy mapping was re-pushed (slot 5 → HID button 4)"
+            vec![1, 2, 3, 4, 4],
+            "the spy mapping was re-pushed complete (slot 5 → HID button 4, slots 1-4 \
+             factory-filled — a 0 slot would be silenced in host mode)"
         );
         assert_eq!(
             g502.read(0x8100, 0x10).unwrap(),

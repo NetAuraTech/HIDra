@@ -1048,6 +1048,14 @@ async fn capture() -> anyhow::Result<()> {
 /// flow is **not re-run** afterwards: when a learned map already exists the
 /// command reports it and exits.
 ///
+/// Discovery **learns and stores only** — it never pushes a standing spy
+/// mapping: a discovered map is incomplete (only the slots the user pressed),
+/// and pushing it standing silenced buttons on real hardware (host mode
+/// persists device-side and its `0` slots are silent — the second hardware
+/// incident, `crate::remap::rearm`). The user then decides whether to bind
+/// slots (`hidra button set`); only an explicit firmware binding makes the
+/// re-arm push the (complete, factory-filled) mapping.
+///
 /// Hardware path: the live G502 X's spy stream (`0x8110`) is started and its
 /// held-slot masks fed into the pure [`DiscoverSession`] engine; the CLI owns
 /// the interactive prompts.
@@ -1244,8 +1252,10 @@ fn gkey(sub: Option<&str>, key: Option<&str>, action: Option<&str>) -> anyhow::R
 
 /// `hidra button <set|list|remove> [slot] [action]` — the active Profile's
 /// Firmware Button (Button-Spy) remap table (ticket #17). The slot is the
-/// Button-Spy slot number learned by `hidra discover`; the mapping is
-/// re-pushed to the mouse on every re-Activation (it resets on replug).
+/// Button-Spy slot number learned by `hidra discover`; a binding set here is
+/// what makes the standing re-arm push the (complete, factory-filled) spy
+/// mapping to the mouse on every re-Activation — a learned slot map alone
+/// pushes nothing standing.
 fn button(sub: Option<&str>, slot: Option<&str>, action: Option<&str>) -> anyhow::Result<()> {
     let manager = ProfileManager::open(config_root());
     match sub {

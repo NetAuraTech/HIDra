@@ -29,22 +29,36 @@
 //! The G502 X's standing pushes are gated accordingly, so the standing state
 //! always leaves the mouse reporting every button normally:
 //!
-//! - **nothing learned** (empty `slot_map`): no push at all. After a replug
-//!   the device is in on-board mode with its factory mapping and every
-//!   button reports normally; a spy mapping or host-mode write here could
-//!   only silence buttons — host mode emits *only* what the spy mapping
-//!   says, and the fn `0x04` mapping layout is unverified on hardware
-//!   (research r2 §2.3, mtaelp §9.4), so an empty or wrong mapping under
-//!   host mode is exactly the dead-mouse case.
-//! - **a learned slot map**: the mapping is re-pushed (the device resets it
-//!   on replug). The write is inert while the device is in on-board mode (the
-//!   mapping applies in host mode only) and restores the learning when a
-//!   spy session or host mode runs.
-//! - **host mode**: only when the Profile explicitly sets `spy_host_mode`
-//!   AND a learned mapping exists for it to apply. Host mode is the
-//!   silencing switch (unmapped buttons stay silent — research r2 §2.3: "a
-//!   mouse left in host mode keeps its unmapped buttons silent"), so it
-//!   never rides with an empty mapping.
+//! - **no explicit firmware binding** (empty `firmware_map`): no push at all,
+//!   even when a slot map was learned. `hidra discover` only **learns and
+//!   stores** the map — the user then decides (via `hidra button set`) whether
+//!   to bind slots. A learned map alone must never ride a standing push.
+//! - **an explicit firmware binding** (the Profile's `firmware_map` is
+//!   non-empty — set by `hidra button set`): the spy mapping is re-pushed, and
+//!   it is **complete** — every covered slot carries either its learned
+//!   binding or the device's factory button (slot `N` → HID button `N`), and
+//!   **no slot ever carries `0`** (see [`spy::spy_push_bytes`]). Host mode is
+//!   pushed too when the Profile explicitly sets `spy_host_mode`.
+//!
+//! # Why the mapping push is NOT inert (the second hardware incident)
+//!
+//! The earlier code assumed a spy-mapping write was "inert while the device
+//! is in on-board mode" (the mapping applies in host mode only). That is
+//! **wrong about the device state**: host mode (`0x8100` fn `0x10 = 2`)
+//! **persists device-side across Core restarts and power states** — the
+//! device is NOT necessarily in on-board mode when the re-arm runs. In host
+//! mode the device emits **only** what the spy mapping says, and every slot
+//! carrying `0` is **silenced**. Proven on real hardware (dead clicks, twice,
+//! recovered only by a factory mapping write `[1..11]` + on-board mode): an
+//! incomplete map `[6,0,0,4,5,3,0,0,0,1,2]` pushed standing left 5 of the
+//! mouse's buttons dead through 3 Core start/restart cycles — the trapped
+//! state survived because the Core re-pushed the same incomplete map every
+//! time and never repaired it.
+//!
+//! Hence the two rules the standing G502 X pushes obey: **binding-gated** (a
+//! learned map alone never triggers a push) and **complete** (uncovered slots
+//! carry the factory value, never `0`), so even a device left in host mode by
+//! a previous run recovers its buttons on the first re-push.
 //!
 //! The engine is pure: it turns a Profile into the list of device writes the
 //! re-arm owes, and the re-enumeration trigger (the Activation runtime's
@@ -72,14 +86,18 @@ pub enum RearmPush {
     GkeyDivert,
     /// ONBOARD PROFILES (`0x8100`) fn `0x10` ← `0x02` — host mode, so the
     /// spy mapping applies and unmapped buttons stay silent. Only owed when
-    /// the Profile explicitly configures it **and** a learned mapping exists
-    /// for it to apply (host mode with an empty mapping silences every
-    /// button — the dead-mouse case).
+    /// the Profile explicitly configures it **and** an explicit firmware
+    /// binding exists (host mode is the silencing switch; it never rides with
+    /// a mere learned map — see the module docs).
     SpyHostMode,
     /// MOUSE BUTTON SPY (`0x8110`) fn `0x04` ← the mapping bytes — the
-    /// learned slot→button map, re-pushed after replug (the device resets it
-    /// to zeros). Inert while the device is in on-board mode (the mapping
-    /// applies in host mode only), so it cannot silence anything standing.
+    /// **complete** slot→button table, re-pushed after replug (the device
+    /// resets it). Every covered slot carries its learned binding or the
+    /// factory value (slot `N` → HID button `N`), never `0`: host mode
+    /// persists device-side across Core restarts, so the device is NOT
+    /// necessarily in on-board mode when this lands, and in host mode every
+    /// `0` slot is silenced (the hardware incident — module docs). Only owed
+    /// when the Profile has an explicit firmware binding.
     SpyMapping(Vec<u8>),
 }
 
@@ -88,11 +106,12 @@ pub enum RearmPush {
 ///
 /// - **G915**: the G-key divert, whenever the Profile binds any G-key (the
 ///   divert swallows the on-board macro so the Core can re-inject).
-/// - **G502 X**: the spy mapping re-push and (explicitly configured) host
-///   mode, and only when a slot map was learned — never a spy start, and
-///   never anything at all when there is nothing learned to push. The
-///   standing state must leave the mouse reporting every button normally
-///   (see the module docs and [`RearmPush`]).
+/// - **G502 X**: the spy mapping (complete, factory-filled — never `0`) and
+///   (explicitly configured) host mode, **only when the Profile has an
+///   explicit firmware binding** (`firmware_map` non-empty, i.e. the user ran
+///   `hidra button set`). A learned `slot_map` alone (from `hidra discover`)
+///   produces **no** standing push: discovery learns and stores, the user
+///   decides whether to bind. Never a spy start (the module docs).
 /// - **PRO X**: nothing (no device-side remap surface in v1).
 #[must_use]
 pub fn rearm_pushes(kind: DeviceKind, profile: &Profile) -> Vec<RearmPush> {
@@ -105,33 +124,30 @@ pub fn rearm_pushes(kind: DeviceKind, profile: &Profile) -> Vec<RearmPush> {
             }
         }
         DeviceKind::G502X => {
-            // Nothing learned → the standing re-arm is a **no-op** for the
-            // mouse. After a replug the device sits in on-board mode with its
-            // factory mapping and reports every button normally; a spy
-            // mapping or host-mode write here could only silence buttons
-            // (host mode emits *only* what the spy mapping says, and the
-            // fn 0x04 mapping layout is unverified on hardware — research r2
-            // §2.3). A firmware binding without a learned slot map produces
-            // empty mapping bytes, so it takes the same no-op path.
-            if profile.g502_x.slot_map.is_empty() {
+            // Binding-gated: the standing spy pushes are owed ONLY when the
+            // user explicitly configured a firmware-button binding
+            // (`hidra button set`). A learned slot_map alone — what
+            // `hidra discover` stores — must NOT trigger any standing push:
+            // pushing a discovered map standing is what silenced buttons on
+            // real hardware (the second incident — the module docs: host mode
+            // persists device-side, and an incomplete map's `0` slots are
+            // silenced in it). No binding → no push at all.
+            if profile.g502_x.firmware_map.is_empty() {
                 return Vec::new();
             }
-            let mut pushes = Vec::new();
+            // An explicit binding exists: build the push set. The mapping is
+            // complete (every covered slot carries its learned binding or the
+            // factory value, never 0 — `spy::spy_push_bytes`), so even a
+            // device left in host mode by a previous run recovers every
+            // unbound button on this re-push.
             let push = spy_push(&profile.g502_x);
-            if push.mapping.is_empty() {
-                // No mapping bytes to say anything: host mode with an empty
-                // mapping would silence every button (the dead-mouse case),
-                // and an empty mapping push says nothing — take the no-op.
-                return Vec::new();
+            let mut pushes = Vec::new();
+            if !push.mapping.is_empty() {
+                pushes.push(RearmPush::SpyMapping(push.mapping));
             }
-            // The learned mapping, re-pushed (the device resets it on replug).
-            // Inert while the device is in on-board mode — it applies in host
-            // mode only — so pushing it standing cannot silence a button.
-            pushes.push(RearmPush::SpyMapping(push.mapping.clone()));
-            // Host mode is the silencing switch: push it only when the
-            // Profile explicitly configures it AND a learned mapping exists
-            // for it to apply. Host mode with an empty mapping is the
-            // dead-mouse case (every button stays silent).
+            // Host mode (the silencing switch) is pushed only when the
+            // Profile explicitly sets `spy_host_mode` AND a binding exists to
+            // apply it to — never with a bare learned map.
             if push.host_mode {
                 pushes.push(RearmPush::SpyHostMode);
             }
@@ -167,10 +183,12 @@ impl RearmOutcome {
 /// spy mapping / host mode) through the [`Device`] seam.
 ///
 /// Called from the Activation runtime's **hot-plug** path — every re-Activation
-/// re-pushes, because all three pieces of state reset on re-enumeration. The
-/// writes are unconditional (no read-back skip): the divert state cannot be
-/// read back, and the spy/host-mode cells hold no meaningful value after a
-/// replug.
+/// re-pushes, because the state resets on re-enumeration (and host mode
+/// *persists* device-side across Core restarts, so the re-push must also be
+/// able to repair a trapped host-mode state — which the complete,
+/// factory-filled mapping does). The writes are unconditional (no read-back
+/// skip): the divert state cannot be read back, and the spy/host-mode cells
+/// hold no meaningful value after a replug.
 #[must_use]
 pub fn rearm_device_side<D: Device + ?Sized>(
     devices: &mut [&mut D],
@@ -281,33 +299,70 @@ mod tests {
     }
 
     #[test]
-    fn the_g502x_owes_nothing_without_a_learned_slot_map() {
-        // The standing re-arm is a no-op for the mouse when there is nothing
-        // learned to push: after a replug the device reports every button
-        // normally in on-board mode, so writing a mapping or host mode could
-        // only silence buttons.
+    fn the_g502x_owes_nothing_without_an_explicit_firmware_binding() {
+        // Binding-gated (the second hardware incident): a learned slot_map
+        // alone — what `hidra discover` stores — must produce NO standing
+        // spy push. Pushing a discovered (incomplete) map standing silenced
+        // buttons on real hardware: host mode persists device-side, and in
+        // host mode every 0 slot of an incomplete map is silenced.
         let plain = Profile::new("p", "P", false);
         assert!(rearm_pushes(DeviceKind::G502X, &plain).is_empty());
-        // A firmware binding without a learned slot map produces empty
-        // mapping bytes: still a no-op (there is nothing to say).
-        let mut unlearned = Profile::new("p", "P", false);
-        unlearned.g502_x.firmware_map.push(Mapping {
-            input: MappingInput::Button(5),
-            action: MappingAction::Key { code: 48 },
-        });
-        assert!(rearm_pushes(DeviceKind::G502X, &unlearned).is_empty());
+        // A learned slot map with NO firmware binding: still a no-op —
+        // discovery learns and stores; the user decides (via
+        // `hidra button set`) whether to bind slots.
+        let mut learned_only = Profile::new("p", "P", false);
+        learned_only.g502_x.slot_map.insert(5, 275);
+        learned_only.g502_x.slot_map.insert(9, 276);
+        assert!(
+            rearm_pushes(DeviceKind::G502X, &learned_only).is_empty(),
+            "a learned slot map alone must never trigger a standing spy push"
+        );
+        // Host mode requested without a binding: still a no-op.
+        let mut host_only = Profile::new("p", "P", false);
+        host_only.g502_x.spy_host_mode = true;
+        host_only.g502_x.slot_map.insert(5, 275);
+        assert!(rearm_pushes(DeviceKind::G502X, &host_only).is_empty());
     }
 
     #[test]
-    fn the_g502x_owes_the_mapping_and_explicit_host_mode_when_learned() {
-        let profile = profile_with_spy();
-        // Host mode off: the mapping re-push only.
+    fn the_g502x_owes_a_complete_mapping_only_with_an_explicit_binding() {
+        // An explicit firmware binding exists: the owed mapping covers every
+        // slot — learned slots carry their binding, the others the factory
+        // value (slot N → HID button N), and NO slot carries 0 (an incomplete
+        // map silences its 0 slots in host mode, which persists device-side).
+        let profile = profile_with_spy(); // slot 5 learned (275 → HID 4), bound
         assert_eq!(
             rearm_pushes(DeviceKind::G502X, &profile),
-            vec![RearmPush::SpyMapping(vec![0, 0, 0, 0, 4])]
+            vec![RearmPush::SpyMapping(vec![1, 2, 3, 4, 4])],
+            "slots 1-4 and none beyond the top bound slot carry the factory value"
         );
+        for push in rearm_pushes(DeviceKind::G502X, &profile) {
+            if let RearmPush::SpyMapping(mapping) = push {
+                assert!(
+                    !mapping.contains(&0),
+                    "a standing mapping must never carry 0 (a silenced slot)"
+                );
+            }
+        }
+        // The trapped-state shape from the hardware incident: a profile with
+        // bindings across the map re-encodes complete — the factory slots are
+        // repaired, never left 0.
+        let mut spread = Profile::new("p", "P", false);
+        for slot in [1u16, 4, 5, 6, 10, 11] {
+            spread.g502_x.slot_map.insert(slot, 271 + slot);
+            spread.g502_x.firmware_map.push(Mapping {
+                input: MappingInput::Button(slot),
+                action: MappingAction::Key { code: 48 },
+            });
+        }
+        match rearm_pushes(DeviceKind::G502X, &spread).as_slice() {
+            [RearmPush::SpyMapping(mapping)] => {
+                assert_eq!(mapping, &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+            }
+            other => panic!("expected exactly one complete mapping push, got {other:?}"),
+        }
         // Host mode explicitly on: the mode write rides along — but only
-        // because a learned mapping exists for it to apply.
+        // because an explicit binding exists to apply it to.
         let mut host = profile_with_spy();
         host.g502_x = G502XConfig {
             spy_host_mode: true,
@@ -316,15 +371,10 @@ mod tests {
         assert_eq!(
             rearm_pushes(DeviceKind::G502X, &host),
             vec![
-                RearmPush::SpyMapping(vec![0, 0, 0, 0, 4]),
+                RearmPush::SpyMapping(vec![1, 2, 3, 4, 4]),
                 RearmPush::SpyHostMode,
             ]
         );
-        // Host mode requested but nothing learned: no push at all — host
-        // mode with an empty mapping silences every button.
-        let mut empty_host = Profile::new("p", "P", false);
-        empty_host.g502_x.spy_host_mode = true;
-        assert!(rearm_pushes(DeviceKind::G502X, &empty_host).is_empty());
     }
 
     #[test]
@@ -358,9 +408,11 @@ mod tests {
                 .is_err(),
             "the standing re-arm never starts the spy (no fn 0x01 write)"
         );
+        // The owed mapping is complete (factory-filled, never 0): slot 5's
+        // binding (HID 4) with slots 1-4 at their factory values.
         assert_eq!(
             g502.read(feature::BUTTON_SPY, 0x04).unwrap(),
-            vec![0, 0, 0, 0, 4]
+            vec![1, 2, 3, 4, 4]
         );
     }
 
@@ -381,10 +433,10 @@ mod tests {
         assert!(!outcome.all_succeeded());
         assert_eq!(outcome.failures.len(), 1);
         assert_eq!(outcome.failures[0].0, DeviceKind::G915);
-        // The G502 X's mapping push still landed.
+        // The G502 X's mapping push still landed — complete, factory-filled.
         assert_eq!(
             g502.read(feature::BUTTON_SPY, 0x04).unwrap(),
-            vec![0, 0, 0, 0, 4]
+            vec![1, 2, 3, 4, 4]
         );
     }
 }
