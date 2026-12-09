@@ -324,10 +324,7 @@ pub async fn snapshot(api: &CoreApi) -> TrayState {
         .await
         .map(|ps| ps.into_iter().map(TrayProfile::from).collect())
         .unwrap_or_default();
-    let conflicts = api
-        .get_conflicts()
-        .await
-        .unwrap_or_else(|_| Vec::new());
+    let conflicts = api.get_conflicts().await.unwrap_or_else(|_| Vec::new());
     TrayState {
         profiles,
         devices: api.devices_snapshot(),

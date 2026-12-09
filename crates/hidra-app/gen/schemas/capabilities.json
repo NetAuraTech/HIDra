@@ -1,0 +1,1 @@
+{"main-capability":{"identifier":"main-capability","description":"The main window: the Tauri core commands (the D-Bus client surface — hidra-ui proxies) plus the window controls the single-instance hand-off uses. No device access: the UI is a pure D-Bus client (ADR-0001).","local":true,"windows":["main"],"permissions":["core:default"]}}

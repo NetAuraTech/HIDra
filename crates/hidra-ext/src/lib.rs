@@ -274,7 +274,10 @@ mod tests {
         assert!(js.contains(&format!("<method name=\"{FOCUS_GET_METHOD}\">")));
         assert!(js.contains(&format!("<method name=\"{FOCUS_WINDOW_LIST_METHOD}\">")));
         assert!(js.contains(&format!("<signal name=\"{FOCUS_CHANGED_SIGNAL}\">")));
-        assert!(js.contains("get_window_list()"), "the window-list method reads the Shell's window list");
+        assert!(
+            js.contains("get_window_list()"),
+            "the window-list method reads the Shell's window list"
+        );
         assert!(js.contains("notify::focus-window"));
         assert!(js.contains("get_wm_class()"));
         assert!(js.contains("Gio.DBusExportedObject.wrapJSObject"));

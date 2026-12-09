@@ -532,7 +532,11 @@ mod tests {
         let bindings = m
             .set_bindings("gaming", &["STEAM".into(), "ste".into(), "a*b".into()])
             .unwrap();
-        assert_eq!(bindings[0].app_ids, vec!["STEAM", "ste"], "dedup keeps the first case variant; wildcards are dropped");
+        assert_eq!(
+            bindings[0].app_ids,
+            vec!["STEAM", "ste"],
+            "dedup keeps the first case variant; wildcards are dropped"
+        );
         // Replacing with an empty list removes the Profile's Bindings.
         let bindings = m.set_bindings("gaming", &[]).unwrap();
         assert!(bindings.is_empty());

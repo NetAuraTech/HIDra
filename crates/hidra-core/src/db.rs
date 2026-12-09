@@ -331,8 +331,7 @@ impl CoreApi {
     /// loop watches, so the exit is clean (the connection drops, systemd
     /// sees a normal exit). The UI then closes its own window.
     async fn quit(&self) -> Result<(), CoreError> {
-        self.quit
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.quit.store(true, std::sync::atomic::Ordering::SeqCst);
         Ok(())
     }
 
@@ -609,16 +608,6 @@ impl CoreApi {
 }
 
 /// Serve the Core's D-Bus API, claiming `BUS_NAME`.
-///
-/// Connects to the **session bus** by default, or to an explicit D-Bus
-/// `address` when given (used by the integration test to run a private bus).
-///
-/// Returns a [`zbus::Connection`]. **The `Type=dbus` contract**: `build()`
-/// does not return until the well-known `BUS_NAME` is owned on the bus, so
-/// anything that waits on the bus name (the systemd unit, the UI) is
-/// guaranteed the interface is live. Keep the returned connection alive for
-/// the interface to stay reachable.
-    /// Serve the Core's D-Bus API, claiming `BUS_NAME`.
 ///
 /// Connects to the **session bus** by default, or to an explicit D-Bus
 /// `address` when given (used by the integration test to run a private bus).

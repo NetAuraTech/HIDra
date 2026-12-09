@@ -4,7 +4,7 @@
   "version": "0.1.0",
   "identifier": "net.netauratech.hidra1.ui",
   "build": {
-    "frontendDist": "../frontend"
+    "frontendDist": "frontend"
   },
   "app": {
     "windows": [
