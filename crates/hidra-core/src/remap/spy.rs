@@ -20,13 +20,20 @@
 //!   learned slot→button map lives in the Config store
 //!   ([`G502XConfig::slot_map`](crate::config::G502XConfig::slot_map)) as
 //!   evdev codes and is translated at the transport edge
-//!   ([`spy_push_bytes`]).
+//!   ([`spy_push_bytes`]). A pushed mapping is **complete**: every covered
+//!   slot carries its learned binding or the factory value (slot `N` → `N`),
+//!   never `0` — in host mode a `0` slot is silenced, and host mode persists
+//!   device-side across Core restarts (the dead-buttons hardware incident —
+//!   [`super::rearm`]).
 //! - **host mode** (`0x8100` fn `0x10 = 2`) is what silences the *unmapped*
 //!   buttons: in on-board mode the firmware keeps executing its own actions
-//!   (the spy is a tap); in host mode the spy mapping applies instead.
+//!   (the spy is a tap); in host mode the spy mapping applies instead. It is
+//!   pushed only when the Profile explicitly sets `spy_host_mode` **and** an
+//!   explicit firmware binding exists.
 //! - **the mapping resets on replug** — the re-push after re-enumeration is
 //!   the transport's job, driven from the Activation runtime
-//!   ([`rearm_device_side`](super::rearm)).
+//!   ([`rearm_device_side`](super::rearm)), and is owed only when the Profile
+//!   has an explicit firmware binding (a learned map alone pushes nothing).
 //!
 //! # Protocol note (flagged in the PR)
 //!
@@ -224,30 +231,55 @@ impl SpyEngine {
     }
 }
 
-/// Encode one spy fn 0x03/0x04 mapping payload from the Profile's learned
-/// slot→button map: one byte per slot, `0` = disabled, Logitech's HID button
-/// number = evdev button code − 272 + 1 (BTN_LEFT = 272 → HID 1). Slots the
-/// map does not cover stay `0` (disabled — the host never sees them).
+/// Encode one spy fn 0x04 mapping payload for the device: **every slot
+/// covered, never `0`** — one byte per slot, Logitech's HID button number.
+///
+/// The payload is **complete by construction**: slot `N` always carries at
+/// least its factory value (`N` — the device's factory button, so a slot the
+/// user never configured keeps emitting its own HID button), and a slot the
+/// Profile bound through `hidra button set` carries the HID button its
+/// learned `slot_map` entry maps to (evdev button code − 272 + 1; BTN_LEFT =
+/// 272 → HID 1). An out-of-range learned code falls back to the slot's
+/// factory value — never `0`.
+///
+/// This is the hardware-incident rule: in host mode the device emits **only**
+/// what the mapping says, and every `0` slot is **silenced**. A payload
+/// carrying `0`s (as an incomplete map produces) left the device with dead
+/// buttons on real hardware (the trapped `[6,0,0,4,5,3,0,0,0,1,2]` case — see
+/// [`super::rearm`]). No standing push may ever carry a `0`.
 ///
 /// The translation is deliberately at the transport edge: the Config store
 /// keeps evdev codes (what the Core injects), the wire carries Logitech's
 /// button numbers (what `0x8110` fn 0x04 accepts).
 #[must_use]
 pub fn spy_push_bytes(profile: &G502XConfig) -> Vec<u8> {
-    // The payload covers every slot the learned map reaches (1-based), so a
-    // map whose highest slot is 9 carries 9 bytes — slots the map does not
-    // cover stay 0 (disabled).
-    let top = profile.slot_map.keys().copied().max().unwrap_or(0);
-    let mut payload = vec![0u8; top as usize];
+    // The payload covers the highest valid slot any input touches (a learned
+    // slot or a bound slot, 1..=MAX_BUTTONS), so a map whose top slot is 11
+    // carries 11 bytes — every slot up to it is either bound or
+    // factory-filled. Codes outside the slot range are not slots (a stale or
+    // foreign entry) and never widen the payload.
+    let top = profile
+        .slot_map
+        .keys()
+        .copied()
+        .chain(profile.firmware_map.iter().filter_map(|m| match m.input {
+            MappingInput::Button(slot) if (1..=MAX_BUTTONS).contains(&slot) => Some(slot),
+            _ => None,
+        }))
+        .max()
+        .unwrap_or(0) as usize;
+    let mut payload: Vec<u8> = (1..=top).map(|n| n as u8).collect(); // factory fill: slot N → N
     for (&slot, &button) in &profile.slot_map {
-        if slot >= 1 && slot <= top {
+        if (1..=top as u16).contains(&slot) {
             // Logitech's HID button number = evdev button code − 272 + 1
-            // (BTN_LEFT = 272 → HID 1). A code outside the button space maps
-            // to 0 (disabled) rather than a wrapped byte.
-            payload[slot as usize - 1] = button
+            // (BTN_LEFT = 272 → HID 1). A code outside the button space keeps
+            // the slot's factory value — never 0 (a 0 would silence the slot).
+            if let Some(n) = button
                 .checked_sub(272)
                 .and_then(|n| u8::try_from(n + 1).ok())
-                .unwrap_or(0);
+            {
+                payload[slot as usize - 1] = n;
+            }
         }
     }
     payload
@@ -409,16 +441,32 @@ mod tests {
     }
 
     #[test]
-    fn spy_push_bytes_encode_the_learned_slot_map_for_the_wire() {
+    fn spy_push_bytes_encode_a_complete_factory_filled_mapping() {
         let mut profile = G502XConfig::default();
         profile.slot_map.insert(1, 272); // BTN_LEFT → HID button 1
         profile.slot_map.insert(5, 275); // BTN_SIDE → HID button 4
         profile.slot_map.insert(9, 276); // BTN_EXTRA → HID button 5
         let push = spy_push(&profile);
-        // One byte per slot up to the highest learned slot, HID button
-        // numbers (evdev − 272 + 1); unlearned slots stay 0 (disabled).
-        assert_eq!(push.mapping, vec![1, 0, 0, 0, 4, 0, 0, 0, 5]);
+        // Every covered slot carries its learned binding or the factory
+        // value (slot N → HID button N) — never 0: in host mode (which
+        // persists device-side) a 0 slot is silenced, and an incomplete
+        // standing map is the dead-buttons hardware incident.
+        assert_eq!(push.mapping, vec![1, 2, 3, 4, 4, 6, 7, 8, 5]);
+        assert!(
+            !push.mapping.contains(&0),
+            "a standing mapping must never carry 0 (a silenced slot)"
+        );
         assert!(!push.host_mode, "host mode is off by default");
+    }
+
+    #[test]
+    fn spy_push_bytes_never_silence_a_slot_with_a_bad_learned_code() {
+        // An evdev code outside the button space falls back to the slot's
+        // factory value rather than a 0 (a 0 would silence the slot).
+        let mut profile = G502XConfig::default();
+        profile.slot_map.insert(3, 100); // not a button code → factory 3
+        profile.slot_map.insert(3, u16::MAX); // still not → factory 3
+        assert_eq!(spy_push(&profile).mapping, vec![1, 2, 3]);
     }
 
     #[test]

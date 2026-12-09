@@ -51,11 +51,14 @@ pub async fn push_profile(profile: &Profile) -> Vec<String> {
         }
     }
     // The device-side remaps (ticket #17): re-arm the G915's G-key divert and
-    // — only when a spy mapping was learned — the G502 X's mapping / host mode
-    // on their live nodes. The divert resets on every re-enumeration, so that
-    // push is unconditional; the mouse pushes are gated by the engine (never a
-    // spy start — the Button-Spy is a discovery-session mechanism only, and a
-    // standing spy start silenced the mouse's clicks: the hardware incident).
+    // — only when the Profile has an explicit firmware binding — the G502 X's
+    // (complete) spy mapping / host mode on their live nodes. The divert
+    // resets on every re-enumeration, so that push is unconditional; the
+    // mouse pushes are gated by the engine (a learned map alone pushes
+    // nothing, and never a spy start — the Button-Spy is a
+    // discovery-session mechanism only; a standing spy start or an
+    // incomplete standing mapping both silenced the mouse's clicks: the
+    // hardware incidents — see `crate::remap::rearm`).
     if let Ok(node) = transport::find_live_node(0x4099).await {
         let pushes = rearm_pushes(crate::device::DeviceKind::G502X, profile);
         match real::rearm_node(&node, &pushes).await {
