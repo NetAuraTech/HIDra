@@ -184,7 +184,7 @@ impl CoreApi {
     /// tab shows its "extension required" banner + install button from this.
     /// `Ok(true)` = per-app switching is live; `Ok(false)` = the extension is
     /// required (the Default Profile stays active) with the install hint.
-    async fn get_per_app_state(&self) -> Result<(bool, String), CoreError> {
+    pub async fn get_per_app_state(&self) -> Result<(bool, String), CoreError> {
         Ok(match &*self.per_app.lock().unwrap() {
             PerAppState::Active => (true, String::new()),
             PerAppState::ExtensionRequired { install_hint } => (false, install_hint.clone()),
@@ -194,7 +194,7 @@ impl CoreApi {
     /// The last focused WM_CLASS the focus task saw (ticket #18): `""` before
     /// the first focus event or when focus was lost; the observable the
     /// end-to-end switching test re-reads after driving a focus change.
-    async fn get_focused_app(&self) -> Result<String, CoreError> {
+    pub async fn get_focused_app(&self) -> Result<String, CoreError> {
         Ok(self.focus.last().flatten().unwrap_or_default())
     }
 
@@ -205,7 +205,7 @@ impl CoreApi {
     /// The present Devices with their live/offline state and battery (the
     /// tray's battery line + the UI's offline badge). The daemon's device
     /// task refreshes it; an empty list means no Device was ever seen.
-    async fn list_devices(&self) -> Result<Vec<DeviceInfo>, CoreError> {
+    pub async fn list_devices(&self) -> Result<Vec<DeviceInfo>, CoreError> {
         Ok(self.devices.lock().unwrap().clone())
     }
 
@@ -224,7 +224,7 @@ impl CoreApi {
 
     /// Every Binding (Profile ↔ app ids) in the global config — the Binding
     /// editor reads the chips from here.
-    async fn get_bindings(&self) -> Result<Vec<BindingInfo>, CoreError> {
+    pub async fn get_bindings(&self) -> Result<Vec<BindingInfo>, CoreError> {
         let manager = self.manager();
         Ok(manager
             .bindings()
@@ -247,7 +247,7 @@ impl CoreApi {
 
     /// Create a Profile named `name` (slug id, unique). Not device-facing:
     /// the new Profile is created inactive; the UI activates it on demand.
-    async fn create_profile(&self, name: &str) -> Result<ProfileInfo, CoreError> {
+    pub async fn create_profile(&self, name: &str) -> Result<ProfileInfo, CoreError> {
         let manager = self.manager();
         let profile = manager.create(name).map_err(CoreError::from_store)?;
         Ok(ProfileInfo {
@@ -259,7 +259,7 @@ impl CoreApi {
     }
 
     /// Rename a Profile (the display name; the stable id does not move).
-    async fn rename_profile(&self, id: &str, name: &str) -> Result<(), CoreError> {
+    pub async fn rename_profile(&self, id: &str, name: &str) -> Result<(), CoreError> {
         let manager = self.manager();
         manager.rename(id, name).map_err(CoreError::from_store)?;
         Ok(())
@@ -267,7 +267,7 @@ impl CoreApi {
 
     /// Duplicate a Profile: a new Profile with the source's full content and
     /// a fresh id. Not device-facing (the copy is inactive).
-    async fn duplicate_profile(&self, id: &str) -> Result<ProfileInfo, CoreError> {
+    pub async fn duplicate_profile(&self, id: &str) -> Result<ProfileInfo, CoreError> {
         let manager = self.manager();
         let profile = manager.duplicate(id).map_err(CoreError::from_store)?;
         Ok(ProfileInfo {
@@ -281,7 +281,7 @@ impl CoreApi {
     /// Delete a Profile. The Default Profile is **undeletable**
     /// (`StoreError::DefaultProtected`). Deleting the active Profile falls
     /// the active id back to the Default and pushes it (device-facing).
-    async fn delete_profile(&self, id: &str) -> Result<(), CoreError> {
+    pub async fn delete_profile(&self, id: &str) -> Result<(), CoreError> {
         let manager = self.manager();
         let was_active = manager.active_id().map(|a| a == id).unwrap_or(false);
         manager.delete(id).map_err(CoreError::from_store)?;
@@ -315,7 +315,7 @@ impl CoreApi {
     /// Replace the Bindings of one Profile (the Binding editor's save):
     /// multi-app, case-insensitive, wildcards refused. Not device-facing
     /// (a Binding decides *which* Profile activates, not what it contains).
-    async fn set_profile_bindings(
+    pub async fn set_profile_bindings(
         &self,
         profile_id: &str,
         app_ids: Vec<String>,
@@ -330,7 +330,7 @@ impl CoreApi {
     /// Quit the Core (the tray's "Quit"): sets the flag the daemon's run
     /// loop watches, so the exit is clean (the connection drops, systemd
     /// sees a normal exit). The UI then closes its own window.
-    async fn quit(&self) -> Result<(), CoreError> {
+    pub async fn quit(&self) -> Result<(), CoreError> {
         self.quit.store(true, std::sync::atomic::Ordering::SeqCst);
         Ok(())
     }
