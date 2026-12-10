@@ -23,7 +23,7 @@ use crate::detection::DetectedDevice;
 use crate::device::{Device, DeviceKind};
 use crate::remap::rearm::rearm_device_side;
 
-use super::activate::{Activate, ActivationOutcome};
+use super::activate::{Activate, ActivationOutcome, EditScope};
 use super::history::WriteHistory;
 use super::manage::ProfileManager;
 
@@ -112,6 +112,56 @@ impl ActivationRuntime {
     /// resolved it, and the push is the same idempotent engine run.
     pub fn push_profile_now(&mut self, profile: &Profile) -> ActivationOutcome {
         self.push(profile)
+    }
+
+    /// Push **one Device kind's slice of the Profile** (ticket #49 — the
+    /// edit side's scoped immediate push): the same idempotent engine run as
+    /// [`Self::push_profile_now`], but only the Devices of `scope`'s kind are
+    /// considered and (for a [`EditScope::Feature`] scope) only that
+    /// feature's value is pushed — an edit changes one Device's values, so
+    /// the other Devices' push state must not surface on this edit. The
+    /// device-side remap re-arm rides only the whole-`Device` scope (the
+    /// G915's G-key divert and the G502 X's Button-Spy mapping / host mode
+    /// all reset on every re-enumeration; a feature-scoped value edit owes
+    /// no remap re-push — the next Activation re-arms). A kind with no
+    /// present Device is a skip (nothing to push, nothing to fail — the "not
+    /// present stays `Ok`" contract).
+    pub fn push_profile_scoped(
+        &mut self,
+        scope: EditScope,
+        profile: &Profile,
+    ) -> ActivationOutcome {
+        let kind = scope.kind();
+        let devices: Vec<&mut dyn Device> = self
+            .devices
+            .iter_mut()
+            .filter(|d| d.kind() == kind)
+            .map(|b| b.as_mut())
+            .collect();
+        let mut engine = Activate::new(devices, self.history.clone());
+        let outcome = engine.run_scoped(scope, profile);
+        // The device-side remaps (ticket #17): the re-arm the whole-profile
+        // push runs, scoped to this kind — the G915's G-key divert and the
+        // G502 X's Button-Spy mapping / host mode all reset on every
+        // re-enumeration, and the firmware-button edits change exactly the
+        // state this re-arm writes. Best-effort per Device, like the
+        // profile push itself (the failures are logged, never part of the
+        // edit's toast — the toast carries the feature-write outcome).
+        if scope.pushes_rearm() {
+            let rearm = rearm_device_side(
+                &mut self
+                    .devices
+                    .iter_mut()
+                    .filter(|d| d.kind() == kind)
+                    .map(|b| b.as_mut())
+                    .collect::<Vec<_>>(),
+                profile,
+            );
+            for (kind, error) in &rearm.failures {
+                eprintln!("hidra-core: device-side re-arm skipped for {kind} ({error})");
+            }
+        }
+        outcome
     }
 
     /// Replace the present Devices (a hot-plug / hot-unplug) and re-Activate.

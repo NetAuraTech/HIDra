@@ -28,7 +28,7 @@ pub mod manage;
 pub mod real;
 pub mod runtime;
 
-pub use activate::{Activate, ActivationOutcome};
+pub use activate::{Activate, ActivationOutcome, EditScope};
 pub use history::{Outcome, WriteEntry, WriteHistory};
 pub use manage::{ProfileInfo, ProfileManager};
 pub use runtime::ActivationRuntime;
