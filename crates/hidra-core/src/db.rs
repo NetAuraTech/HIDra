@@ -504,10 +504,13 @@ impl CoreApi {
     /// immediately — the re-read confirms the device value changed.
     pub async fn set_dpi(&self, dpi: u16) -> Result<(), CoreError> {
         let dpi = crate::detection::validate_dpi(u32::from(dpi)).map_err(CoreError::Config)?;
-        self.edit_active_g502(|g| {
-            g.dpi = dpi;
-            Ok(())
-        })
+        self.edit_active_g502(
+            Some(crate::profiles::activate::FEATURE_ADJUSTABLE_DPI),
+            move |g| {
+                g.dpi = dpi;
+                Ok(())
+            },
+        )
         .await
     }
 
@@ -705,20 +708,26 @@ impl CoreApi {
                 "report rate {ms} ms is outside the supported 1..=8 ms"
             )));
         }
-        self.edit_active_g502(|g| {
-            g.report_rate = ms;
-            Ok(())
-        })
+        self.edit_active_g502(
+            Some(crate::profiles::activate::FEATURE_REPORT_RATE),
+            move |g| {
+                g.report_rate = ms;
+                Ok(())
+            },
+        )
         .await
     }
 
     /// Toggle the HiRes wheel ("smooth" scrolling, feature `0x2121`),
     /// persisted and pushed immediately.
     pub async fn set_hires_wheel(&self, on: bool) -> Result<(), CoreError> {
-        self.edit_active_g502(|g| {
-            g.hires_wheel = on;
-            Ok(())
-        })
+        self.edit_active_g502(
+            Some(crate::profiles::activate::FEATURE_HIRES_WHEEL),
+            move |g| {
+                g.hires_wheel = on;
+                Ok(())
+            },
+        )
         .await
     }
 
@@ -739,7 +748,7 @@ impl CoreApi {
             )));
         }
         let action = parse_mapping_action(kind, arg)?;
-        self.edit_active_g502(move |g| {
+        self.edit_active_g502_rearm(move |g| {
             let _ = crate::remap::spy::apply_button_mapping(g, slot, action);
             Ok(())
         })
@@ -749,7 +758,7 @@ impl CoreApi {
     /// Remove a firmware button's binding (the slot falls back to its factory
     /// button on the next re-arm push), persisted and pushed immediately.
     pub async fn clear_button_mapping(&self, slot: u16) -> Result<(), CoreError> {
-        self.edit_active_g502(move |g| {
+        self.edit_active_g502_rearm(move |g| {
             g.firmware_map
                 .retain(|m| m.input != crate::config::MappingInput::Button(slot));
             Ok(())
@@ -1172,11 +1181,25 @@ impl CoreApi {
         Ok(())
     }
 
-    /// The immediate push of one G502 X edit (ticket #20): like [`Self::push_profile`]
-    /// but a failed push comes back as a `Device` error — the UI's non-intrusive
-    /// toast — while the edit itself is already persisted (the next Activation
-    /// retries it; the write history carries the failure).
-    async fn push_profile_strict(&self, id: &str) -> Result<(), CoreError> {
+    /// The immediate push of one Device edit (tickets #20/#21, scoping
+    /// #49): like [`Self::push_profile`] but a failed push comes back as a
+    /// `Device` error — the UI's non-intrusive toast — while the edit itself
+    /// is already persisted (the next Activation retries it; the write
+    /// history carries the failure).
+    ///
+    /// `scope` restricts the push (and the reported outcome) to **one
+    /// Device kind** — and, for the G502 X's value edits, to the one feature
+    /// the edit touched: an edit changes one Device's values, so the other
+    /// Devices' push state (and a sibling feature's failure on the same
+    /// Device) must not taint this edit's result (a G502 X report-rate
+    /// rejection used to surface on the PRO X EQ edit's toast, and on a
+    /// G502 X DPI edit whose DPI write had landed). A not-present Device
+    /// stays a skip (`Ok`), not a failure.
+    async fn push_profile_strict(
+        &self,
+        id: &str,
+        scope: crate::profiles::EditScope,
+    ) -> Result<(), CoreError> {
         let profile = {
             let manager = self.manager();
             manager
@@ -1184,13 +1207,18 @@ impl CoreApi {
                 .map_err(|e| CoreError::Device(e.to_string()))?
         };
         // The real transport when the daemon enabled it (production): the
-        // per-Device outcomes decide the toast.
+        // per-Device outcomes decide the toast; the scope narrows the push
+        // (and the reported outcome) to the edited kind — and, for the
+        // G502 X's value edits, to the one feature the edit touched (the
+        // per-kind helpers honour the feature granularity).
         if self
             .real_transport
             .load(std::sync::atomic::Ordering::SeqCst)
         {
             let mut failures = Vec::new();
-            for (kind, outcome) in crate::profiles::real::push_profile_strict(&profile).await {
+            for (kind, outcome) in
+                crate::profiles::real::push_profile_strict(&profile, Some(scope)).await
+            {
                 if let crate::profiles::real::PushOutcome::Failed(reason) = outcome {
                     failures.push(format!("{kind:?}: {reason}"));
                 }
@@ -1208,7 +1236,7 @@ impl CoreApi {
         };
         let outcome = {
             let mut rt = runtime.lock().unwrap();
-            rt.push_profile_now(&profile)
+            rt.push_profile_scoped(scope, &profile)
         };
         if outcome.failures.is_empty() {
             return Ok(());
@@ -1234,34 +1262,76 @@ impl CoreApi {
     /// immediately (ticket #20's device-facing edits): the edit lands in the
     /// Config store first (the source of truth), then the push runs; a failed
     /// push surfaces as a `Device` error (the toast) without undoing the edit.
+    ///
+    /// Ticket #49: the push is scoped to the **G502 X** and, for the value
+    /// edits (`feature` = `Some`), to the one feature the edit touched — the
+    /// other Devices' push state and a sibling feature's failure on the same
+    /// Device (the report-rate rejection) must not taint this edit's
+    /// reported result.
     async fn edit_active_g502(
+        &self,
+        feature: Option<u16>,
+        f: impl FnOnce(&mut crate::config::G502XConfig) -> Result<(), CoreError>,
+    ) -> Result<(), CoreError> {
+        let id = self.edit_active_profile(move |p| f(&mut p.g502_x)).await?;
+        let scope = match feature {
+            Some(feature) => {
+                crate::profiles::EditScope::Feature(crate::device::DeviceKind::G502X, feature)
+            }
+            None => crate::profiles::EditScope::Device(crate::device::DeviceKind::G502X),
+        };
+        self.push_profile_strict(&id, scope).await
+    }
+
+    /// Edit the active Profile's G502 X configuration for a **firmware-button
+    /// binding** (ticket #20's `SetButtonMapping` / `ClearButtonMapping`) and
+    /// push the re-arm immediately: the edit's device write IS the device-side
+    /// remap re-arm (the spy mapping / host mode), so the push is scoped to
+    /// the re-arm only — the Profile's value writes (and a report-rate
+    /// rejection among them) are unrelated to the edit and must not taint its
+    /// result (ticket #49).
+    async fn edit_active_g502_rearm(
         &self,
         f: impl FnOnce(&mut crate::config::G502XConfig) -> Result<(), CoreError>,
     ) -> Result<(), CoreError> {
         let id = self.edit_active_profile(move |p| f(&mut p.g502_x)).await?;
-        self.push_profile_strict(&id).await
+        self.push_profile_strict(
+            &id,
+            crate::profiles::EditScope::Rearm(crate::device::DeviceKind::G502X),
+        )
+        .await
     }
 
     /// Edit the active Profile's G915 configuration, persist it, and push
     /// immediately (ticket #21's device-facing edits): same contract as
-    /// [`Self::edit_active_g502`].
+    /// [`Self::edit_active_g502`] — scoped to the **G915** (ticket #49; the
+    /// whole-device scope: the G915's pushes are its brightness + report
+    /// rate + G-key divert re-arm, all the edit's own).
     async fn edit_active_g915(
         &self,
         f: impl FnOnce(&mut crate::config::G915Config) -> Result<(), CoreError>,
     ) -> Result<(), CoreError> {
         let id = self.edit_active_profile(move |p| f(&mut p.g915)).await?;
-        self.push_profile_strict(&id).await
+        self.push_profile_strict(
+            &id,
+            crate::profiles::EditScope::Device(crate::device::DeviceKind::G915),
+        )
+        .await
     }
 
     /// Edit the active Profile's PRO X configuration, persist it, and push
     /// immediately (ticket #21's device-facing edits): same contract as
-    /// [`Self::edit_active_g502`].
+    /// [`Self::edit_active_g502`] — scoped to the **PRO X** (ticket #49).
     async fn edit_active_prox(
         &self,
         f: impl FnOnce(&mut crate::config::ProXConfig) -> Result<(), CoreError>,
     ) -> Result<(), CoreError> {
         let id = self.edit_active_profile(move |p| f(&mut p.prox)).await?;
-        self.push_profile_strict(&id).await
+        self.push_profile_strict(
+            &id,
+            crate::profiles::EditScope::Device(crate::device::DeviceKind::ProX),
+        )
+        .await
     }
 
     /// Edit the active Profile and persist it (no push — the host-side edits:
@@ -1785,6 +1855,122 @@ mod tests {
         let state = api.get_onboard_state().await.unwrap();
         assert_eq!(state.mode, "unknown");
         assert!(state.profiles.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A Device whose every write of one feature is rejected (the device's
+    /// current state — ticket #49's G502 X report-rate rejection: `0x8060`
+    /// is rejected by the Device while the sibling DPI write lands). Reads
+    /// still work (the idempotence read-back and the other features).
+    struct RejectingWrite {
+        inner: crate::device::FakeDevice,
+        rejecting_feature: u16,
+    }
+
+    impl crate::device::Device for RejectingWrite {
+        fn serial(&self) -> &str {
+            self.inner.serial()
+        }
+        fn kind(&self) -> crate::device::DeviceKind {
+            self.inner.kind()
+        }
+        fn is_online(&self) -> bool {
+            self.inner.is_online()
+        }
+        fn set_online(&mut self, online: bool) {
+            self.inner.set_online(online)
+        }
+        fn read(
+            &mut self,
+            feature: u16,
+            register: u8,
+        ) -> Result<Vec<u8>, crate::device::DeviceError> {
+            self.inner.read(feature, register)
+        }
+        fn write(
+            &mut self,
+            feature: u16,
+            register: u8,
+            data: &[u8],
+        ) -> Result<(), crate::device::DeviceError> {
+            if feature == self.rejecting_feature {
+                return Err(crate::device::DeviceError(
+                    "a HID++2.0 feature returned an error".into(),
+                ));
+            }
+            self.inner.write(feature, register, data)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_device_edit_reports_only_its_own_device_and_feature() {
+        // Ticket #49 (the cross-device error tainting): the G502 X's
+        // report-rate write (0x8060) is rejected by the Device in its current
+        // state (a device behaviour — the same write worked at an earlier
+        // startup), while the DPI write lands. Every edit must report only
+        // its own Device's (and, for the G502 X, its own feature's) outcome:
+        // - the PRO X EQ edit reports success (the PRO X write landed) even
+        //   though the G502 X's report rate is rejected;
+        // - the G502 X DPI edit reports success (the DPI write landed) even
+        //   though the report-rate write on the same Device is rejected — the
+        //   DPI success is not masked;
+        // - the G502 X report-rate edit reports the rejection (its own
+        //   failure);
+        // - the G915 brightness edit reports only the G915 outcome.
+        let root = tmp_root("edit-scope");
+        let g502 = RejectingWrite {
+            inner: crate::device::FakeDevice::g502x(),
+            rejecting_feature: crate::profiles::activate::FEATURE_REPORT_RATE,
+        };
+        let runtime = Arc::new(Mutex::new(crate::profiles::ActivationRuntime::new(
+            &root,
+            vec![
+                Box::new(g502),
+                Box::new(crate::device::FakeDevice::g915()),
+                Box::new(crate::device::FakeDevice::pro_x()),
+            ],
+        )));
+        let api = CoreApi::new(&root).with_runtime(runtime);
+
+        // The PRO X EQ edit: the G502 X's report-rate rejection must not
+        // surface on it (the cross-device tainting — the reported defect).
+        api.set_prox_eq(vec![3, -2, 0, 1, -1, 0, 2, -3, 0, 1])
+            .await
+            .expect("the PRO X EQ edit reports success (no cross-device error)");
+
+        // The G502 X DPI edit: the DPI write lands; the sibling report-rate
+        // rejection on the same Device must not mask it.
+        api.set_dpi(3200)
+            .await
+            .expect("the DPI edit reports success (the sibling rejection does not mask it)");
+
+        // The G502 X report-rate edit: its own rejection surfaces (the
+        // failure belongs to this edit — the write did not land).
+        let err = api
+            .set_polling_rate(4)
+            .await
+            .expect_err("the report-rate edit reports its own rejection");
+        assert!(
+            matches!(err, CoreError::Device(ref m) if m.contains("push did not reach the device")),
+            "the report-rate failure surfaces as a Device error: {err}"
+        );
+
+        // The G915 brightness edit: only the G915 outcome (the G502 X's
+        // rejection is irrelevant here).
+        api.set_g915_brightness(80)
+            .await
+            .expect("the G915 brightness edit reports only the G915 outcome");
+
+        // The edits persisted (the store is the source of truth) even where
+        // the push failed (the report-rate edit).
+        {
+            let store = api.store.lock().unwrap();
+            let p = store.load_profile("default").unwrap();
+            assert_eq!(p.g502_x.dpi, 3200);
+            assert_eq!(p.g502_x.report_rate, 4, "the refused push kept the edit");
+            assert_eq!(p.g915.brightness, 80);
+            assert_eq!(p.prox.eq, vec![3, -2, 0, 1, -1, 0, 2, -3, 0, 1]);
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 }

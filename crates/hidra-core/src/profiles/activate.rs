@@ -162,6 +162,68 @@ pub fn device_pushes(kind: DeviceKind, profile: &Profile) -> Vec<Push> {
     }
 }
 
+/// The push scope of one device-facing edit (ticket #49): an edit pushes
+/// and reports only what it changed — the other Devices' push state must
+/// not taint its result, and (for the G502 X) a sibling feature's failure
+/// on the same Device must not mask the value the edit landed. The
+/// Activation path keeps pushing the whole Profile ([`Activate::run`],
+/// unchanged).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditScope {
+    /// Every feature the Profile owes one Device kind, plus that kind's
+    /// device-side remap re-arm (the G915 / PRO X edits — per-device
+    /// granularity, the v1 answer the ticket names; the G915's G-key edits
+    /// owe exactly the divert re-arm this carries).
+    Device(DeviceKind),
+    /// One feature's value write only, on one Device kind — the feature id
+    /// per [`device_pushes`] (the G502 X's value edits: a DPI edit must not
+    /// be masked by a sibling report-rate failure on the same Device). No
+    /// re-arm (a value edit owes no device-side remap write — the next
+    /// Activation re-arms).
+    Feature(DeviceKind, u16),
+    /// The device-side remap re-arm only, on one Device kind — the G502 X's
+    /// firmware-button edits: their device write IS the re-arm (the spy
+    /// mapping / host mode), and the Profile's value writes are unrelated to
+    /// the edit (a report-rate rejection must not taint them). No value
+    /// writes.
+    Rearm(DeviceKind),
+}
+
+impl EditScope {
+    /// The Device kind the scope names.
+    #[must_use]
+    pub fn kind(self) -> DeviceKind {
+        match self {
+            Self::Device(kind) | Self::Feature(kind, _) | Self::Rearm(kind) => kind,
+        }
+    }
+
+    /// The single feature the scope restricts the value writes to (`None` =
+    /// every feature the kind owes).
+    #[must_use]
+    pub fn feature(self) -> Option<u16> {
+        match self {
+            Self::Feature(_, feature) => Some(feature),
+            Self::Device(_) | Self::Rearm(_) => None,
+        }
+    }
+
+    /// Whether the scope carries the kind's Profile value writes (false for
+    /// [`EditScope::Rearm`] — a re-arm-only edit owes no value write).
+    #[must_use]
+    pub fn pushes_values(self) -> bool {
+        !matches!(self, Self::Rearm(_))
+    }
+
+    /// Whether the scope carries the kind's device-side remap re-arm (false
+    /// for [`EditScope::Feature`] — a value edit owes no remap re-push; the
+    /// next Activation re-arms).
+    #[must_use]
+    pub fn pushes_rearm(self) -> bool {
+        !matches!(self, Self::Feature(..))
+    }
+}
+
 /// The result of one Activation run: what was attempted, what reached the
 /// Devices, and what failed (to be retried on the next state change).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -217,6 +279,47 @@ impl<'a, D: Device + ?Sized> Activate<'a, D> {
             outcome.devices_considered.push(kind);
             for push in device_pushes(kind, profile) {
                 let entry = push_one(device, kind, &push, &self.history);
+                if let Outcome::Failed(_) = &entry.outcome {
+                    outcome.failures.push(entry.clone());
+                }
+                outcome.writes_attempted.push(entry);
+            }
+        }
+        outcome
+    }
+
+    /// Push `profile` **scoped to one Device kind** (ticket #49 — the edit
+    /// side's immediate push): only the Devices of `scope`'s kind are
+    /// considered; a [`EditScope::Feature`] scope further narrows the push to
+    /// that feature's value write (the G502 X's value edits — a DPI edit must
+    /// not be masked by a report-rate failure on the same Device), and a
+    /// [`EditScope::Rearm`] scope pushes no value at all (its device write is
+    /// the re-arm, which the runtime runs — see
+    /// [`ActivationRuntime::push_profile_scoped`]). The whole-profile run
+    /// ([`Self::run`]) stays the Activation path's job; an edit changes one
+    /// Device's values, so the other Devices' push state must not surface on
+    /// this edit. A kind with no present Device is a skip (nothing to push,
+    /// nothing to fail — the "not present stays `Ok`" contract).
+    pub fn run_scoped(&mut self, scope: EditScope, profile: &Profile) -> ActivationOutcome {
+        let mut outcome = ActivationOutcome {
+            profile_id: profile.id.clone(),
+            devices_considered: Vec::new(),
+            writes_attempted: Vec::new(),
+            failures: Vec::new(),
+        };
+        if !scope.pushes_values() {
+            return outcome;
+        }
+        for device in &mut self.devices {
+            if device.kind() != scope.kind() {
+                continue;
+            }
+            outcome.devices_considered.push(scope.kind());
+            for push in device_pushes(scope.kind(), profile)
+                .into_iter()
+                .filter(|p| scope.feature().is_none_or(|f| p.feature == f))
+            {
+                let entry = push_one(device, scope.kind(), &push, &self.history);
                 if let Outcome::Failed(_) = &entry.outcome {
                     outcome.failures.push(entry.clone());
                 }
@@ -618,6 +721,205 @@ mod tests {
         // The G502 X owes three pushes (DPI, report rate, HiRes wheel), the
         // G915 two (brightness, report rate) and the PRO X two (EQ, sidetone).
         assert_eq!(outcome.writes_attempted.len(), 7);
+        h.cleanup();
+    }
+
+    // ------------------------------------------------------------------
+    // Ticket #49: the edit side's scoped push — an edit pushes (and reports)
+    // only its own Device kind (and, for the G502 X's value edits, only the
+    // one feature the edit touched). The whole-profile run above stays the
+    // Activation path's job.
+    // ------------------------------------------------------------------
+
+    /// A Device whose every write of one feature fails (the device-rejection
+    /// case ticket #49 names: the G502 X's report-rate write `0x8060` is
+    /// rejected by the Device in its current state — a device behaviour, not
+    /// a code bug). Reads still work (the idempotence read-back and the
+    /// sibling features are unaffected).
+    struct RejectingWrite {
+        inner: FakeDevice,
+        rejecting_feature: u16,
+    }
+
+    impl RejectingWrite {
+        fn new(inner: FakeDevice, rejecting_feature: u16) -> Self {
+            Self {
+                inner,
+                rejecting_feature,
+            }
+        }
+    }
+
+    impl Device for RejectingWrite {
+        fn serial(&self) -> &str {
+            self.inner.serial()
+        }
+        fn kind(&self) -> DeviceKind {
+            self.inner.kind()
+        }
+        fn is_online(&self) -> bool {
+            self.inner.is_online()
+        }
+        fn set_online(&mut self, online: bool) {
+            self.inner.set_online(online)
+        }
+        fn read(&mut self, feature: u16, register: u8) -> Result<Vec<u8>, DeviceError> {
+            self.inner.read(feature, register)
+        }
+        fn write(&mut self, feature: u16, register: u8, data: &[u8]) -> Result<(), DeviceError> {
+            if feature == self.rejecting_feature {
+                return Err(DeviceError("a HID++2.0 feature returned an error".into()));
+            }
+            self.inner.write(feature, register, data)
+        }
+    }
+
+    #[test]
+    fn a_scoped_push_never_touches_another_device_kind() {
+        // The cross-device tainting (the reported defect): a PRO X edit must
+        // not push (nor report) the G502 X / G915 — the whole-profile run
+        // stays the Activation path's job.
+        let h = Harness::new("scope-cross");
+        let mut profile = h.manager.active().unwrap();
+        profile.g502_x.dpi = 3200;
+        profile.g915.brightness = 80;
+        profile.prox.eq = vec![3, -2, 0, 1, -1, 0, 2, -3, 0, 1];
+        let mut g502 = FakeDevice::g502x();
+        let mut g915 = FakeDevice::g915();
+        let mut prox = FakeDevice::pro_x();
+        let mut engine = Activate::new(
+            vec![&mut g502 as &mut dyn Device, &mut g915, &mut prox],
+            h.history.clone(),
+        );
+        // A PRO X-scoped edit: only the PRO X is pushed.
+        let outcome = engine.run_scoped(EditScope::Device(DeviceKind::ProX), &profile);
+        assert!(outcome.all_succeeded());
+        assert_eq!(outcome.devices_considered, vec![DeviceKind::ProX]);
+        // The PRO X's EQ landed; the other Devices were not touched.
+        assert_eq!(
+            prox.read(FEATURE_EQUALIZER, REG_EQ_GAINS).unwrap(),
+            vec![
+                3u8,
+                (-2i8) as u8,
+                0,
+                1,
+                (-1i8) as u8,
+                0,
+                2,
+                (-3i8) as u8,
+                0,
+                1
+            ]
+        );
+        assert_eq!(g502.write_count(), 0, "the G502 X was not pushed");
+        assert_eq!(g915.write_count(), 0, "the G915 was not pushed");
+        h.cleanup();
+    }
+
+    #[test]
+    fn a_scoped_push_of_an_absent_kind_is_a_skip() {
+        // "A device that is not present / not live stays a skip (Ok), not a
+        // failure": the scoped run over a kind with no present Device pushes
+        // nothing and fails nothing.
+        let h = Harness::new("scope-absent");
+        let profile = h.manager.active().unwrap();
+        let mut prox = FakeDevice::pro_x();
+        let mut engine = Activate::new(vec![&mut prox as &mut dyn Device], h.history.clone());
+        let outcome = engine.run_scoped(EditScope::Device(DeviceKind::G502X), &profile);
+        assert!(outcome.all_succeeded());
+        assert!(outcome.devices_considered.is_empty());
+        assert!(outcome.writes_attempted.is_empty());
+        assert_eq!(prox.write_count(), 0);
+        h.cleanup();
+    }
+
+    #[test]
+    fn a_feature_scoped_push_writes_only_its_feature() {
+        // The within-device granularity (ticket #49's G502 X case): a DPI
+        // edit pushes only the DPI — the sibling report-rate / HiRes writes
+        // are not attempted, so their state cannot mask the DPI result.
+        let h = Harness::new("scope-feature");
+        let mut profile = h.manager.active().unwrap();
+        profile.g502_x.dpi = 3200;
+        let mut g502 = FakeDevice::g502x(); // fixture: DPI 2400, rate 1 ms
+        let mut engine = Activate::new(vec![&mut g502 as &mut dyn Device], h.history.clone());
+        let outcome = engine.run_scoped(
+            EditScope::Feature(DeviceKind::G502X, FEATURE_ADJUSTABLE_DPI),
+            &profile,
+        );
+        assert!(outcome.all_succeeded());
+        assert_eq!(outcome.writes_attempted.len(), 1);
+        assert_eq!(outcome.writes_attempted[0].feature, FEATURE_ADJUSTABLE_DPI);
+        assert_eq!(read_dpi(&mut g502), 3200, "the DPI write landed");
+        assert_eq!(
+            g502.write_count(),
+            1,
+            "only the DPI write was attempted (no sibling feature write)"
+        );
+        h.cleanup();
+    }
+
+    #[test]
+    fn a_failing_sibling_feature_does_not_mask_the_edited_feature() {
+        // The ticket's G502 X DPI case, on the fake seam: the report-rate
+        // write (0x8060) is rejected by the Device (its current state — a
+        // device behaviour), while the DPI write lands. The DPI-scoped edit
+        // reports success (the DPI write landed); the report-rate failure
+        // surfaces only on the report-rate's own scoped edit.
+        let h = Harness::new("scope-mask");
+        let mut profile = h.manager.active().unwrap();
+        profile.g502_x.dpi = 3200;
+        // The Profile asks for a rate the Device does not hold (the fake
+        // holds 1 ms): the report-rate write is actually attempted (and
+        // rejected) instead of being skipped by the idempotent read-back.
+        profile.g502_x.report_rate = 4;
+        let mut g502 = RejectingWrite::new(FakeDevice::g502x(), FEATURE_REPORT_RATE);
+
+        // The DPI edit: scoped to the DPI feature — the rejected report-rate
+        // write is not attempted, so the DPI edit reports success. (A fresh
+        // engine per run, like the daemon drives it.)
+        {
+            let mut engine = Activate::new(vec![&mut g502 as &mut dyn Device], h.history.clone());
+            let dpi_edit = engine.run_scoped(
+                EditScope::Feature(DeviceKind::G502X, FEATURE_ADJUSTABLE_DPI),
+                &profile,
+            );
+            assert!(
+                dpi_edit.all_succeeded(),
+                "the DPI edit must not be masked by the report-rate rejection: {:?}",
+                dpi_edit.failures
+            );
+        }
+        assert_eq!(read_dpi(&mut g502), 3200, "the DPI write landed");
+
+        // The report-rate edit: its own scoped run reports the rejection
+        // (the failure belongs to the report-rate edit, not the DPI one).
+        {
+            let mut engine = Activate::new(vec![&mut g502 as &mut dyn Device], h.history.clone());
+            let rate_edit = engine.run_scoped(
+                EditScope::Feature(DeviceKind::G502X, FEATURE_REPORT_RATE),
+                &profile,
+            );
+            assert!(!rate_edit.all_succeeded());
+            assert_eq!(rate_edit.failures.len(), 1);
+            assert_eq!(rate_edit.failures[0].feature, FEATURE_REPORT_RATE);
+        }
+        h.cleanup();
+    }
+
+    #[test]
+    fn a_rearm_scope_pushes_no_profile_value() {
+        // The firmware-button edits (ticket #49): their device write IS the
+        // re-arm — the scoped run pushes no Profile value write (the re-arm
+        // itself is the runtime's job; see `push_profile_scoped`).
+        let h = Harness::new("scope-rearm");
+        let profile = h.manager.active().unwrap();
+        let mut g502 = FakeDevice::g502x();
+        let mut engine = Activate::new(vec![&mut g502 as &mut dyn Device], h.history.clone());
+        let outcome = engine.run_scoped(EditScope::Rearm(DeviceKind::G502X), &profile);
+        assert!(outcome.all_succeeded());
+        assert!(outcome.writes_attempted.is_empty());
+        assert_eq!(g502.write_count(), 0, "no Profile value write is attempted");
         h.cleanup();
     }
 }

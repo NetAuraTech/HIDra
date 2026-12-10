@@ -201,38 +201,114 @@ pub enum PushOutcome {
 ///
 /// A Device that is not present / not live yields `Ok` (a skip, not a
 /// failure): the edit is stored and the next state change retries it.
+///
+/// Ticket #49: `scope` narrows the push (and the reported outcome) to **one
+/// Device kind** — and, for a [`EditScope::Feature`] scope, to the one
+/// feature the edit touched (the G502 X's value edits: a DPI write landing
+/// must not be masked by a sibling report-rate failure on the same Device).
+/// A kind outside the scope is not pushed at all; the device-side remap
+/// re-arm rides only the whole-`Device` / `Rearm` scopes (the
+/// firmware-button / G-key edits owe exactly that re-arm — their device
+/// write is the re-arm itself).
 pub async fn push_profile_strict(
     profile: &Profile,
+    scope: Option<crate::profiles::EditScope>,
 ) -> Vec<(crate::device::DeviceKind, PushOutcome)> {
+    use crate::profiles::EditScope;
     let mut outcomes = Vec::new();
+    let scope_of = |kind: crate::device::DeviceKind| match scope {
+        Some(s) if s.kind() == kind => s,
+        _ => EditScope::Device(kind),
+    };
     // G502 X: DPI, polling rate, HiRes wheel — each write reads back; a
     // mismatch or a transport error is a failure the UI must show.
+    if scope.is_none_or(|s| s.kind() == crate::device::DeviceKind::G502X) {
+        push_g502x_strict(
+            profile,
+            scope_of(crate::device::DeviceKind::G502X),
+            &mut outcomes,
+        )
+        .await;
+    }
+    // G915 (ticket #21): the brightness + report-rate pushes (each reads
+    // back), then the G-key divert re-arm (unconditional — its state cannot be
+    // read back). A not-present Device is a skip, not a failure: no outcome
+    // is pushed when the live node cannot be found.
+    if scope.is_none_or(|s| s.kind() == crate::device::DeviceKind::G915) {
+        push_g915_strict(
+            profile,
+            scope_of(crate::device::DeviceKind::G915),
+            &mut outcomes,
+        )
+        .await;
+    }
+    // PRO X (ticket #21): the EQ gains (raw V1 write) + the sidetone (the
+    // echo is the confirmation). A not-present Device is a skip, not a
+    // failure: no outcome is pushed when the live node cannot be found.
+    if scope.is_none_or(|s| s.kind() == crate::device::DeviceKind::ProX) {
+        push_prox_strict(
+            profile,
+            scope_of(crate::device::DeviceKind::ProX),
+            &mut outcomes,
+        )
+        .await;
+    }
+    outcomes
+}
+
+/// The G502 X's strict push set (DPI, report rate, HiRes wheel — each read
+/// back, then the device-side remaps re-arm): every failure it collects is a
+/// failure of **this Device kind only** (ticket #49). `scope`'s feature
+/// restricts the value writes to one feature (a [`EditScope::Feature`] — the
+/// edit's own value); the whole-`Device` / `Rearm` scopes push the set and /
+/// or the re-arm per their contract. Pushed alone by [`push_profile_strict`]
+/// with a scope, and as part of the whole-profile run.
+async fn push_g502x_strict(
+    profile: &Profile,
+    scope: crate::profiles::EditScope,
+    outcomes: &mut Vec<(crate::device::DeviceKind, PushOutcome)>,
+) {
+    let feature = scope.feature();
     let mut g502_failures = Vec::new();
-    match transport::set_dpi(profile.g502_x.dpi).await {
-        Ok((written, read_back)) if written == read_back => {}
-        Ok((written, read_back)) => g502_failures.push(format!(
-            "DPI {written} written but read back {read_back} (mismatch)"
-        )),
-        Err(e) => g502_failures.push(format!("DPI push failed ({e})")),
+    if scope.pushes_values()
+        && feature.is_none_or(|f| f == crate::profiles::activate::FEATURE_ADJUSTABLE_DPI)
+    {
+        match transport::set_dpi(profile.g502_x.dpi).await {
+            Ok((written, read_back)) if written == read_back => {}
+            Ok((written, read_back)) => g502_failures.push(format!(
+                "DPI {written} written but read back {read_back} (mismatch)"
+            )),
+            Err(e) => g502_failures.push(format!("DPI push failed ({e})")),
+        }
     }
-    match transport::set_report_rate(profile.g502_x.report_rate).await {
-        Ok((written, read_back)) if written == read_back => {}
-        Ok((written, read_back)) => g502_failures.push(format!(
-            "report rate {written} ms written but read back {read_back} ms (mismatch)"
-        )),
-        Err(e) => g502_failures.push(format!("report rate push failed ({e})")),
+    if scope.pushes_values()
+        && feature.is_none_or(|f| f == crate::profiles::activate::FEATURE_REPORT_RATE)
+    {
+        match transport::set_report_rate(profile.g502_x.report_rate).await {
+            Ok((written, read_back)) if written == read_back => {}
+            Ok((written, read_back)) => g502_failures.push(format!(
+                "report rate {written} ms written but read back {read_back} ms (mismatch)"
+            )),
+            Err(e) => g502_failures.push(format!("report rate push failed ({e})")),
+        }
     }
-    match transport::set_hires_wheel(profile.g502_x.hires_wheel).await {
-        Ok((written, read_back)) if written == read_back => {}
-        Ok((written, read_back)) => g502_failures.push(format!(
-            "HiRes wheel {written} written but read back {read_back} (mismatch)"
-        )),
-        Err(e) => g502_failures.push(format!("HiRes wheel push failed ({e})")),
+    if scope.pushes_values()
+        && feature.is_none_or(|f| f == crate::profiles::activate::FEATURE_HIRES_WHEEL)
+    {
+        match transport::set_hires_wheel(profile.g502_x.hires_wheel).await {
+            Ok((written, read_back)) if written == read_back => {}
+            Ok((written, read_back)) => g502_failures.push(format!(
+                "HiRes wheel {written} written but read back {read_back} (mismatch)"
+            )),
+            Err(e) => g502_failures.push(format!("HiRes wheel push failed ({e})")),
+        }
     }
     // The device-side remaps re-arm on the same live node (gated by the
-    // engine — a learned map alone pushes nothing; see `rearm`).
+    // engine — a learned map alone pushes nothing; see `rearm`). Only on the
+    // scopes that carry the re-arm (a feature-scoped value edit — the DPI /
+    // rate / wheel — owes no remap re-push).
     #[allow(clippy::collapsible_if)]
-    if g502_failures.is_empty() {
+    if scope.pushes_rearm() && g502_failures.is_empty() {
         if let Ok(node) = transport::find_live_node(0x4099).await {
             let pushes = rearm_pushes(crate::device::DeviceKind::G502X, profile);
             if let Err(e) = real::rearm_node(&node, &pushes).await {
@@ -248,27 +324,41 @@ pub async fn push_profile_strict(
             PushOutcome::Failed(g502_failures.join("; "))
         },
     ));
-    // G915 (ticket #21): the brightness + report-rate pushes (each reads
-    // back), then the G-key divert re-arm (unconditional — its state cannot be
-    // read back). A not-present Device is a skip, not a failure: no outcome
-    // is pushed when the live node cannot be found.
+}
+
+/// The G915's strict push set (brightness + report rate, then the G-key
+/// divert re-arm): every failure it collects is a failure of **this Device
+/// kind only** (ticket #49). `scope`'s feature restricts the value writes to
+/// one feature; the whole-`Device` scope pushes the set and the re-arm. A
+/// not-present Device is a skip, not a failure — no outcome is pushed when
+/// the live node cannot be found.
+async fn push_g915_strict(
+    profile: &Profile,
+    scope: crate::profiles::EditScope,
+    outcomes: &mut Vec<(crate::device::DeviceKind, PushOutcome)>,
+) {
+    let feature = scope.feature();
     if let Ok(node) = transport::find_live_node(0xc33e).await {
         let mut g915_failures = Vec::new();
-        match transport::set_g915_brightness(profile.g915.brightness).await {
-            Ok((written, read_back)) if written == read_back => {}
-            Ok((written, read_back)) => g915_failures.push(format!(
-                "brightness {written} written but read back {read_back} (mismatch)"
-            )),
-            Err(e) => g915_failures.push(format!("brightness push failed ({e})")),
+        if feature.is_none_or(|f| f == crate::profiles::activate::FEATURE_BRIGHTNESS) {
+            match transport::set_g915_brightness(profile.g915.brightness).await {
+                Ok((written, read_back)) if written == read_back => {}
+                Ok((written, read_back)) => g915_failures.push(format!(
+                    "brightness {written} written but read back {read_back} (mismatch)"
+                )),
+                Err(e) => g915_failures.push(format!("brightness push failed ({e})")),
+            }
         }
-        match transport::set_g915_report_rate(profile.g915.report_rate).await {
-            Ok((written, read_back)) if written == read_back => {}
-            Ok((written, read_back)) => g915_failures.push(format!(
-                "report rate {written} ms written but read back {read_back} ms (mismatch)"
-            )),
-            Err(e) => g915_failures.push(format!("report rate push failed ({e})")),
+        if feature.is_none_or(|f| f == crate::profiles::activate::FEATURE_REPORT_RATE) {
+            match transport::set_g915_report_rate(profile.g915.report_rate).await {
+                Ok((written, read_back)) if written == read_back => {}
+                Ok((written, read_back)) => g915_failures.push(format!(
+                    "report rate {written} ms written but read back {read_back} ms (mismatch)"
+                )),
+                Err(e) => g915_failures.push(format!("report rate push failed ({e})")),
+            }
         }
-        if g915_failures.is_empty() {
+        if scope.pushes_rearm() && g915_failures.is_empty() {
             let pushes = rearm_pushes(crate::device::DeviceKind::G915, profile);
             if let Err(e) = real::rearm_node(&node, &pushes).await {
                 g915_failures.push(format!("G-key divert re-arm failed ({e})"));
@@ -283,18 +373,32 @@ pub async fn push_profile_strict(
             },
         ));
     }
-    // PRO X (ticket #21): the EQ gains (raw V1 write) + the sidetone (the
-    // echo is the confirmation). A not-present Device is a skip, not a
-    // failure: no outcome is pushed when the live node cannot be found.
+}
+
+/// The PRO X's strict push set (EQ gains + sidetone): every failure it
+/// collects is a failure of **this Device kind only** (ticket #49).
+/// `scope`'s feature restricts the value writes to one feature; the
+/// whole-`Device` scope pushes the whole set. A not-present Device is a skip,
+/// not a failure — no outcome is pushed when the live node cannot be found.
+async fn push_prox_strict(
+    profile: &Profile,
+    scope: crate::profiles::EditScope,
+    outcomes: &mut Vec<(crate::device::DeviceKind, PushOutcome)>,
+) {
+    let feature = scope.feature();
     if transport::find_live_node(0x0aba).await.is_ok() {
         let mut prox_failures = Vec::new();
-        match transport::write_prox_eq_gains(&profile.prox.eq).await {
-            Ok(()) => {}
-            Err(e) => prox_failures.push(format!("EQ gains write failed ({e})")),
+        if feature.is_none_or(|f| f == crate::profiles::activate::FEATURE_EQUALIZER) {
+            match transport::write_prox_eq_gains(&profile.prox.eq).await {
+                Ok(()) => {}
+                Err(e) => prox_failures.push(format!("EQ gains write failed ({e})")),
+            }
         }
-        match transport::set_prox_sidetone(profile.prox.sidetone).await {
-            Ok(_) => {}
-            Err(e) => prox_failures.push(format!("sidetone write failed ({e})")),
+        if feature.is_none_or(|f| f == crate::profiles::activate::FEATURE_SIDETONE) {
+            match transport::set_prox_sidetone(profile.prox.sidetone).await {
+                Ok(_) => {}
+                Err(e) => prox_failures.push(format!("sidetone write failed ({e})")),
+            }
         }
         outcomes.push((
             crate::device::DeviceKind::ProX,
@@ -305,7 +409,6 @@ pub async fn push_profile_strict(
             },
         ));
     }
-    outcomes
 }
 
 /// The spy push set of the active Profile (the CLI's `hidra button list`
