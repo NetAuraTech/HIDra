@@ -54,10 +54,10 @@ pub struct ProfileInfo {
     pub is_active: bool,
 }
 
-/// A present Device as the Core reports it over D-Bus (the UI's offline badge
-/// + battery line — spec §6 degradation states).
-///
-/// Mirrors `hidra_core::db::DeviceInfo` on the wire.
+/// A present Device as the Core reports it over D-Bus — the UI's offline
+/// badge and battery line (spec §6 degradation states), plus the System
+/// tab's device info (ticket #22: serial, firmware, live Channel, receiver).
+/// Mirrors `hidra_core::db::DeviceInfo`.
 #[derive(
     Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, zbus::zvariant::Type,
 )]
@@ -73,6 +73,14 @@ pub struct DeviceInfo {
     /// The battery line read on the live Channel ("", when offline or
     /// unreadable).
     pub battery: String,
+    /// The firmware version (main application) read on the live Channel
+    /// ("", when offline or unreadable).
+    pub firmware: String,
+    /// The live Channel's node the Device answered on ("", when offline or
+    /// unreadable).
+    pub channel: String,
+    /// The receiver the Device is paired to ("", when unreadable).
+    pub receiver: String,
 }
 
 /// A competing HID++ manager currently running (spec §5: the UI shows a
@@ -85,6 +93,66 @@ pub struct ConflictInfo {
     pub name: String,
     /// The matching process name found in the process table.
     pub process: String,
+}
+
+/// The System tab + wizard's read state (ticket #22): the four checklist
+/// badges (udev rule / extension / linger / conflict), each with its exact
+/// fix command. Mirrors `hidra_core::system::SystemState`.
+#[derive(
+    Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, zbus::zvariant::Type,
+)]
+pub struct SystemState {
+    /// Whether `/etc/udev/rules.d/70-hidra.rules` is installed.
+    pub udev_rule: bool,
+    /// The udev rule's exact fix (the single sudo — ADR-0006; `""` when the
+    /// rule is installed).
+    pub udev_fix: String,
+    /// Whether the bundled GNOME extension artifact is on disk.
+    pub extension_installed: bool,
+    /// The bundled extension's version (the UI's label).
+    pub extension_version: String,
+    /// Whether the focus extension is reachable in the running Shell
+    /// (per-app switching live).
+    pub extension_reachable: bool,
+    /// Whether linger is enabled for the current user.
+    pub linger: bool,
+    /// The exact linger fix command (`""` when linger is already enabled).
+    pub linger_fix: String,
+    /// Whether a competing HID++ manager is running.
+    pub conflict: bool,
+}
+
+/// One fix outcome as the Core reports it (ticket #22). Mirrors
+/// `hidra_core::system::FixOutcome`.
+#[derive(
+    Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, zbus::zvariant::Type,
+)]
+pub struct FixOutcome {
+    /// What happened: `"installed"` / `"enabled"` / `"disabled"` /
+    /// `"already"` / `"command"` (the fix is a command the user must run).
+    pub status: String,
+    /// The follow-up the user must do (e.g. the one-time Shell restart
+    /// warning, `""` when none).
+    pub message: String,
+}
+
+/// One write-history entry as the System tab reads it (ticket #22): a
+/// flattened write attempt — device (kind + serial), feature, result, time.
+/// Mirrors `hidra_core::db::WriteEntryInfo`.
+#[derive(
+    Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, zbus::zvariant::Type,
+)]
+pub struct WriteEntryInfo {
+    /// The Device kind the write targeted ("G915" / "G502 X" / "PRO X").
+    pub kind: String,
+    /// The Device serial the write targeted.
+    pub serial: String,
+    /// The HID++ feature id written (e.g. `0x2201` ADJUSTABLE DPI).
+    pub feature: u16,
+    /// The result: `"ok"` or `"failed: <reason>"`.
+    pub result: String,
+    /// When the attempt was made (Unix epoch milliseconds).
+    pub at_ms: u64,
 }
 
 /// One Binding as the Core reports it over D-Bus (the Binding editor's
@@ -254,6 +322,10 @@ pub struct ProXState {
 /// - [`Self::get_g915_state`] / [`Self::get_prox_state`] — the G915 and PRO X
 ///   tabs' reads (ticket #21): the active Profile's stored G915 configuration
 ///   (+ the read-only host info / on-board panel) and the PRO X EQ + sidetone.
+/// - [`Self::get_system_state`] / [`Self::get_write_history`] — the System
+///   tab + wizard's reads (ticket #22): the udev rule / extension / linger /
+///   conflict badges with their exact fixes, and the write history (device,
+///   feature, result, time).
 ///
 /// Edit side (the UI is a pure client — ADR-0004: the Core owns every push;
 /// every edit persists through the Config store and, where it is
@@ -283,6 +355,10 @@ pub struct ProXState {
 /// - [`Self::set_prox_eq`] / [`Self::set_prox_sidetone`] — the PRO X tab's
 ///   edits (ticket #21): both push immediately (the EQ over the raw V1 wire,
 ///   the sidetone over the typed feature).
+/// - [`Self::fix_udev_rule`] / [`Self::fix_extension`] / [`Self::set_linger`]
+///   — the System tab + wizard's fixes (ticket #22): the udev rule (offers
+///   the exact single sudo — the Core is rootless, ADR-0006), the extension
+///   (re-install + best-effort Shell enable), the linger state (`loginctl`).
 /// - [`Self::quit`] — the tray's / the UI's Quit: the daemon exits cleanly.
 ///
 /// Signals: `ActiveProfileChanged` (the Profiles tab / tray follow the
@@ -305,6 +381,8 @@ pub trait Hidra1 {
     fn get_onboard_state(&self) -> zbus::Result<OnboardState>;
     fn get_g915_state(&self) -> zbus::Result<G915State>;
     fn get_prox_state(&self) -> zbus::Result<ProXState>;
+    fn get_system_state(&self) -> zbus::Result<SystemState>;
+    fn get_write_history(&self) -> zbus::Result<Vec<WriteEntryInfo>>;
 
     fn create_profile(&self, name: &str) -> zbus::Result<ProfileInfo>;
     fn rename_profile(&self, id: &str, name: &str) -> zbus::Result<()>;
@@ -336,6 +414,11 @@ pub trait Hidra1 {
     // PRO X tab (ticket #21).
     fn set_prox_eq(&self, gains: Vec<i8>) -> zbus::Result<()>;
     fn set_prox_sidetone(&self, level: u8) -> zbus::Result<()>;
+
+    // System tab + wizard (ticket #22): the fixes behind the badges.
+    fn fix_udev_rule(&self) -> zbus::Result<FixOutcome>;
+    fn fix_extension(&self) -> zbus::Result<FixOutcome>;
+    fn set_linger(&self, enable: bool) -> zbus::Result<FixOutcome>;
 
     fn quit(&self) -> zbus::Result<()>;
 
@@ -413,10 +496,10 @@ impl CoreClient {
     }
 
     /// The read side as one snapshot (the frontend renders the whole UI from
-    /// one call — one round-trip instead of eleven): profiles + active id +
+    /// one call — one round-trip instead of fifteen): profiles + active id +
     /// devices + conflicts + Bindings + per-app state + focused app + the
     /// G502 X tab's state + the on-board panel's state + the G915 tab's state
-    /// + the PRO X tab's state.
+    /// + the PRO X tab's state + the System tab's state + the write history.
     pub async fn snapshot(&self) -> zbus::Result<UiSnapshot> {
         let proxy = self.proxy().await?;
         Ok(UiSnapshot {
@@ -431,6 +514,8 @@ impl CoreClient {
             onboard: proxy.get_onboard_state().await?,
             g915: proxy.get_g915_state().await?,
             prox: proxy.get_prox_state().await?,
+            system: proxy.get_system_state().await?,
+            write_history: proxy.get_write_history().await?,
         })
     }
 }
@@ -470,6 +555,12 @@ pub struct UiSnapshot {
     /// The PRO X tab's read state (ticket #21): the active Profile's stored
     /// 10-band EQ + sidetone.
     pub prox: ProXState,
+    /// The System tab + wizard's read state (ticket #22): the udev rule /
+    /// extension / linger / conflict badges with their exact fixes.
+    pub system: SystemState,
+    /// The write history (ticket #22): every attempted feature write —
+    /// device, feature, result, time.
+    pub write_history: Vec<WriteEntryInfo>,
 }
 
 /// The focus extension's autocomplete source, degrading to an empty list when
@@ -504,6 +595,9 @@ mod tests {
         _assert_is_dbus_type::<ProfileInfo>();
         _assert_is_dbus_type::<DeviceInfo>();
         _assert_is_dbus_type::<ConflictInfo>();
+        _assert_is_dbus_type::<SystemState>();
+        _assert_is_dbus_type::<FixOutcome>();
+        _assert_is_dbus_type::<WriteEntryInfo>();
         _assert_is_dbus_type::<BindingInfo>();
         _assert_is_dbus_type::<ButtonMapping>();
         _assert_is_dbus_type::<SlotEntry>();
@@ -660,6 +754,8 @@ mod tests {
                 drop(p.get_onboard_state());
                 drop(p.get_g915_state());
                 drop(p.get_prox_state());
+                drop(p.get_system_state());
+                drop(p.get_write_history());
                 drop(p.create_profile("x"));
                 drop(p.rename_profile("x", "y"));
                 drop(p.duplicate_profile("x"));
@@ -691,6 +787,9 @@ mod tests {
                 drop(p.clear_g915_key_mapping(30));
                 drop(p.set_prox_eq(vec![0; 10]));
                 drop(p.set_prox_sidetone(40));
+                drop(p.fix_udev_rule());
+                drop(p.fix_extension());
+                drop(p.set_linger(true));
                 drop(p.quit());
             };
             let _ = p;

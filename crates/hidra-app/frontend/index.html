@@ -11,7 +11,9 @@
       <span id="core-status" class="badge">connecting…</span>
     </header>
 
-    <!-- Conflict / degradation banner (read-only; full error states are T11) -->
+    <!-- Conflict / rights / degradation banners (ticket #22: the red udev
+         banner, the orange conflict banner, the Profiles-tab extension
+         banner all render here). -->
     <div id="banners" class="banners"></div>
 
     <nav>
@@ -19,6 +21,7 @@
       <button id="tab-g502x" class="tab" type="button">G502 X</button>
       <button id="tab-g915" class="tab" type="button">G915</button>
       <button id="tab-prox" class="tab" type="button">PRO X</button>
+      <button id="tab-system" class="tab" type="button">System</button>
     </nav>
 
     <main>
@@ -241,8 +244,14 @@
         <div id="prox-eq-presets" class="chips"></div>
         <div id="prox-eq-bands" class="eq-bands"></div>
         <p class="hint">
-          10 bands (the feature's real count; G HUB presents 5). Pushed
-          immediately — the whole set lands in one write.
+          10 bands (the feature's real count; G HUB presents 5). The whole set
+          lands in one write.
+        </p>
+        <p class="hint eq-boot-note">
+          The EQ is stored in the headset's memory (EEPROM) — the change
+          applies when the headset is <strong>power-cycled or reconnected</strong>
+          (next boot), not immediately. This is how the firmware applies EQ
+          updates; there is no real-time apply path.
         </p>
 
         <div class="row">
@@ -255,11 +264,66 @@
         </p>
       </section>
 
+      <!-- System tab (ticket #22): the permanent checklist — udev rule /
+           extension / linger / conflict badges each with a Fix button, the
+           write history, and the device info. The wizard is the first-launch
+           face of the same checklist; every step is repeatable here. -->
+      <section id="pane-system" hidden>
+        <div class="row"><h2>System</h2></div>
+
+        <h2>Checklist</h2>
+        <p class="hint">
+          The four setup states, each with its exact fix. The onboarding
+          wizard is the first-launch face of this same checklist — every step
+          is repeatable here.
+        </p>
+        <ul id="system-checklist" class="checklist"></ul>
+
+        <h2>Write history</h2>
+        <p class="hint">
+          Every attempted device write: device, feature, result, time. A
+          failed write is retried on the next change (the history never drops
+          it silently).
+        </p>
+        <table id="history-table" class="map-table">
+          <thead>
+            <tr><th>Time</th><th>Device</th><th>Feature</th><th>Result</th></tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+
+        <h2>Devices</h2>
+        <p class="hint">
+          Serial, firmware, live Channel, and receiver per Device (read on
+          the live Channel; "unknown" when the Device is offline).
+        </p>
+        <ul id="system-devices" class="sysdevices"></ul>
+      </section>
+
       <section id="pane-devices">
         <div class="row"><h2>Devices</h2></div>
         <ul id="device-list" class="devices"></ul>
       </section>
     </main>
+
+    <!-- Onboarding wizard (ticket #22, first launch only, ~1 min): the 4
+         setup steps. Every step is repeatable from the System tab — the
+         wizard is the first-launch face, not the only entry point. -->
+    <div id="wizard" class="wizard-overlay" hidden>
+      <div class="wizard">
+        <div class="row">
+          <h2 id="wizard-title">Welcome to HIDra</h2>
+          <span id="wizard-step" class="badge"></span>
+        </div>
+        <div id="wizard-body"></div>
+        <div class="row wizard-nav">
+          <button id="wizard-skip" type="button">Skip</button>
+          <span class="spacer"></span>
+          <button id="wizard-back" type="button">Back</button>
+          <button id="wizard-next" type="button">Next</button>
+        </div>
+      </div>
+    </div>
 
     <div id="toasts" class="toasts"></div>
 

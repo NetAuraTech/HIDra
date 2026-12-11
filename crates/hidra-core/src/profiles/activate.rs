@@ -344,14 +344,14 @@ fn push_one<D: Device + ?Sized>(
         push: &Push,
         outcome: Outcome,
     ) -> WriteEntry {
-        WriteEntry {
+        WriteEntry::new(
             kind,
-            serial: device.serial().to_string(),
-            feature: push.feature,
-            register: push.register,
-            value: push.value.clone(),
+            device.serial(),
+            push.feature,
+            push.register,
+            push.value.clone(),
             outcome,
-        }
+        )
     }
     // An offline Device (asleep, link inactive) cannot be read or written:
     // record the failure (the next Activation retries it).

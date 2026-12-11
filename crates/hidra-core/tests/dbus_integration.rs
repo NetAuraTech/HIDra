@@ -325,6 +325,8 @@ const EXPECTED_PROXY_METHODS: &[&str] = &[
     "GetOnboardState",
     "GetG915State",
     "GetProxState",
+    "GetSystemState",
+    "GetWriteHistory",
     "CreateProfile",
     "RenameProfile",
     "DuplicateProfile",
@@ -349,6 +351,9 @@ const EXPECTED_PROXY_METHODS: &[&str] = &[
     "ClearG915KeyMapping",
     "SetProxEq",
     "SetProxSidetone",
+    "FixUdevRule",
+    "FixExtension",
+    "SetLinger",
     "Quit",
 ];
 
@@ -468,6 +473,17 @@ async fn the_served_surface_exposes_every_method_the_ui_proxy_expects() {
         .expect("GetOnboardState");
     core_proxy.get_g915_state().await.expect("GetG915State");
     core_proxy.get_prox_state().await.expect("GetProxState");
+    // The System tab + wizard's reads (ticket #22): the checklist state +
+    // the write history (empty on a fresh store — the call succeeding
+    // proves the methods are wired).
+    core_proxy
+        .get_system_state()
+        .await
+        .expect("GetSystemState");
+    core_proxy
+        .get_write_history()
+        .await
+        .expect("GetWriteHistory");
     // Edit side: exercise one lifecycle call (CreateProfile) and one G502 X
     // edit (SetDpi) so both edit families are proven over the wire too; the
     // rest are asserted by name in the introspection above.
@@ -483,6 +499,135 @@ async fn the_served_surface_exposes_every_method_the_ui_proxy_expects() {
     core_proxy.quit().await.expect("Quit");
 
     drop(core_proxy);
+    drop(client);
+    server.abort();
+    let _ = std::fs::remove_dir_all(&cfg_root);
+}
+
+/// The System tab + wizard's D-Bus surface (ticket #22, issue #22): the
+/// checklist state (`GetSystemState`) round-trips over the wire with its
+/// exact fix commands, and a device-facing push over the wire lands in the
+/// write history (`GetWriteHistory` — device, feature, result, time). The
+/// Core serves its real API on a private bus wired over `FakeDevice`s through
+/// the shared `ActivationRuntime` — the same seam the daemon's edit side
+/// pushes through (ADR-0004).
+#[tokio::test]
+async fn system_tab_state_and_write_history_round_trip_over_dbus() {
+    let Some(bus) = PrivateBus::start() else {
+        eprintln!("SKIP: dbus-daemon not available");
+        return;
+    };
+
+    let cfg_root = tmp_dir("system-cfg");
+    let runtime = Arc::new(std::sync::Mutex::new(
+        hidra_core::profiles::ActivationRuntime::new(
+            &cfg_root,
+            vec![Box::new(hidra_core::device::FakeDevice::g502x())],
+        ),
+    ));
+
+    let server_addr = bus.address.clone();
+    let cfg_for_server = cfg_root.clone();
+    let runtime_for_server = Arc::clone(&runtime);
+    let server = tokio::spawn(async move {
+        let api = hidra_core::db::CoreApi::new(&cfg_for_server).with_runtime(runtime_for_server);
+        let conn = hidra_core::db::serve(api, Some(&server_addr))
+            .await
+            .expect("serve claims the bus name");
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        drop(conn);
+    });
+
+    let client = zbus::connection::Builder::address(bus.address.as_str())
+        .build()
+        .await
+        .expect("client connection");
+    let fdo = DBusProxy::new(&client).await.expect("fdo proxy");
+    let make_name = || zbus::names::BusName::try_from(BUS_NAME).unwrap();
+    for _ in 0..100 {
+        if fdo.name_has_owner(make_name()).await.unwrap_or(false) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        fdo.name_has_owner(make_name()).await.unwrap(),
+        "Core did not claim {BUS_NAME}"
+    );
+    let proxy = hidra_ui::Hidra1Proxy::new(&client)
+        .await
+        .expect("Hidra1 proxy");
+
+    // ---- The checklist state round-trips with its exact fix commands.
+    let state = proxy.get_system_state().await.expect("GetSystemState");
+    assert_eq!(state.extension_version, hidra_ext::EXTENSION_VERSION);
+    // The conflict badge follows the process table (no manager in CI).
+    assert!(!state.conflict, "no competing manager runs in CI");
+    // The linger fix is the exact ADR-0006 command (or empty when already
+    // enabled — the host's state must not decide the test).
+    if state.linger {
+        assert!(state.linger_fix.is_empty());
+    } else {
+        assert!(
+            state.linger_fix.starts_with("loginctl enable-linger"),
+            "the linger fix is the exact command: {}",
+            state.linger_fix
+        );
+    }
+    // The udev fix carries the single sudo (or is empty when installed).
+    if !state.udev_rule {
+        assert!(state.udev_fix.contains("sudo install"));
+        assert!(state.udev_fix.contains("udevadm"));
+    } else {
+        assert!(state.udev_fix.is_empty());
+    }
+
+    // ---- The write history: a device-facing push over the wire lands in
+    // the history (device, feature, result, time).
+    let before = proxy.get_write_history().await.expect("GetWriteHistory");
+    proxy.set_dpi(3200).await.expect("SetDpi");
+    let after = proxy.get_write_history().await.expect("GetWriteHistory");
+    assert!(
+        after.len() > before.len(),
+        "the push landed in the write history: {} → {}",
+        before.len(),
+        after.len()
+    );
+    let entry = after
+        .iter()
+        .find(|e| e.feature == 0x2201)
+        .expect("the DPI write is recorded");
+    assert_eq!(entry.kind, "G502 X");
+    assert_eq!(entry.result, "ok");
+    assert!(entry.at_ms > 0, "the history entry carries a time");
+
+    // ---- An offline Device's push fails: the failure lands in the history
+    // (never dropped silently — ADR-0004) and surfaces as the D-Bus error
+    // the UI's toast reads.
+    {
+        let mut rt = runtime.lock().unwrap();
+        let g502 = rt
+            .devices_mut()
+            .iter_mut()
+            .find(|d| d.kind() == hidra_core::device::DeviceKind::G502X)
+            .unwrap();
+        hidra_core::device::Device::set_online(g502.as_mut(), false);
+    }
+    let err = proxy
+        .set_dpi(1600)
+        .await
+        .expect_err("the offline push fails");
+    assert!(
+        err.to_string().contains("push did not reach the device"),
+        "the offline failure surfaces as a Device error: {err}"
+    );
+    let after = proxy.get_write_history().await.expect("GetWriteHistory");
+    assert!(
+        after.iter().any(|e| e.result.starts_with("failed")),
+        "the failed push is recorded, never dropped silently: {after:?}"
+    );
+
+    drop(proxy);
     drop(client);
     server.abort();
     let _ = std::fs::remove_dir_all(&cfg_root);

@@ -312,11 +312,21 @@ async fn run() -> anyhow::Result<()> {
         }
     }
 
-    // Focus (ticket #18, ADR-0003): first-launch extension auto-install, then
-    // the app-switch loop over the D-Bus focus backend. Everything here
-    // degrades: a missing extension / no session bus leaves per-app switching
-    // off (the Default Profile stays active) and the UI-visible state reports
-    // "extension required" with its install hint — the Core never crashes.
+    // Ticket #22 (onboarding step 4, default on): linger is enabled at the
+    // same first-launch moment — the Core survives logoff / headless
+    // (ADR-0006). Best-effort: a missing `loginctl` (container, CI) degrades
+    // to the System tab's ⚠️ badge with the exact command; the wizard can
+    // still toggle it (checkable off).
+    if !hidra_core::system::Checklist::new().linger_enabled() {
+        let mut runner = hidra_core::system::ShellRunner;
+        let checklist = hidra_core::system::Checklist::new();
+        match checklist.fix_linger(&mut runner, true) {
+            Ok(outcome) => eprintln!("hidra-core: linger — {}", outcome.message),
+            Err(e) => eprintln!(
+                "hidra-core: linger auto-enable skipped ({e}) — the System tab shows the exact command"
+            ),
+        }
+    }
     let focus_state: hidra_core::focus::SharedFocusState =
         std::sync::Arc::new(hidra_core::focus::FocusState::default());
     let focus_runtime = std::sync::Arc::new(std::sync::Mutex::new(ProfileRuntime::new(
@@ -380,6 +390,13 @@ async fn run() -> anyhow::Result<()> {
                         serial: r.serial,
                         online: r.protocol.is_some(),
                         battery: r.battery,
+                        // The System tab's device info (ticket #22): the
+                        // firmware / live Channel / receiver the detection
+                        // report carries (empty when the Device is offline —
+                        // the read happened on the live Channel only).
+                        firmware: r.firmware.unwrap_or_default(),
+                        channel: r.channel_node,
+                        receiver: r.receiver,
                     })
                     .collect(),
                 // No hidraw (CI / container): no Devices, not an error.
