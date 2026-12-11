@@ -49,6 +49,27 @@ Binding, Mapping, Macro, Device, Channel, Activation, Config store).
   Ubuntu/Debian). Without it the test skips.
 - No C toolchain dependencies for the Core (it is pure Rust).
 
+## Install (one sudo)
+
+The `.deb` package installs the Core, the UI, the single-sudo udev rule, the systemd user unit, and the D-Bus activation file:
+
+```sh
+# Build the .deb (requires cargo-deb):
+cargo install cargo-deb
+cargo deb -p hidra-app
+
+# Install (one sudo — the udev rule is the only privileged step):
+sudo dpkg -i target/debian/hidra_0.1.0-1_amd64.deb
+
+# The Core auto-starts at login (systemd user service + linger).
+# Launch the UI on demand:
+hidra-app
+```
+
+After install, the **onboarding wizard** (first launch of `hidra-app`) walks through the four checklist items (udev rule ✅, extension auto-install, linger ✅, conflict detection). The **System tab** (permanent) reports the same four states with one-click fixes.
+
+**Uninstall** is clean: `sudo dpkg -r hidra` removes the binaries, units, udev rule, and D-Bus file; your config (`~/.config/hidra/`) and the installed GNOME extension survive.
+
 ## Run the tests
 
 ```sh
@@ -97,10 +118,12 @@ sequence and the expected `devices` / `set-dpi` / `managers` output.
 
 ### As a systemd user service
 
+The `.deb` package (above) installs the unit system-wide at `/usr/lib/systemd/user/hidra-core.service` and enables it for the installing user. For a manual install (no `.deb`):
+
 ```sh
 # One-time install (see CONTRIBUTING for the full path):
-install -Dm 0644 packaging/systemd/hidra-core.service \
-    "$HOME/.config/systemd/user/hidra-core.service"
+sudo install -Dm 0644 packaging/systemd/hidra-core.service \
+    /usr/lib/systemd/user/hidra-core.service
 systemctl --user daemon-reload
 systemctl --user enable --now hidra-core
 loginctl enable-linger            # keep it alive headless (ADR-0006)

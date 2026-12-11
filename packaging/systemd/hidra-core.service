@@ -12,10 +12,13 @@
 #   - After=graphical-session.target : starts with the session; with linger
 #     (ADR-0006) it also runs headless/after logoff.
 #
-# Install (one-time; the `hidra-core` binary is placed at ~/.local/bin by the
-# install step — see README / CONTRIBUTING):
-#   install -Dm 0644 packaging/systemd/hidra-core.service \
-#       "$HOME/.config/systemd/user/hidra-core.service"
+# Install: the `.deb` (ticket #23) places this file in
+# /usr/lib/systemd/user/ (system-wide, single sudo for the whole package); its
+# postinst enables + starts the unit for the installing user (prerm reverses
+# it). The binary lives at /usr/bin/hidra-core (the .deb's placement — the
+# earlier ~/.local/bin dev-install path is superseded). Manual fallback:
+#   sudo install -Dm 0644 packaging/systemd/hidra-core.service \
+#       /usr/lib/systemd/user/hidra-core.service
 #   systemctl --user daemon-reload
 #   systemctl --user enable --now hidra-core
 #   loginctl enable-linger          # keep it alive headless (ADR-0006)
@@ -28,7 +31,7 @@ After=graphical-session.target
 [Service]
 Type=dbus
 BusName=net.netauratech.hidra1
-ExecStart=%h/.local/bin/hidra-core run
+ExecStart=/usr/bin/hidra-core run
 WatchdogSec=20
 Restart=always
 RestartSec=5

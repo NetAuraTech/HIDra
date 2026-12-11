@@ -6,7 +6,10 @@
 # resolves to an ACL for the seat's user). This is what keeps HIDra
 # **rootless**: the Core opens these nodes as the user, no setuid, no groups.
 #
-# Install (the single sudo — see README / CONTRIBUTING):
+# Install: the `.deb` (ticket #23) places this file at
+# /etc/udev/rules.d/70-hidra.rules (the package's single sudo) and its
+# postinst reloads + triggers udev so the rule takes effect without a replug.
+# Manual fallback (the same single sudo):
 #   sudo install -Dm 0644 packaging/udev/70-hidra.rules /etc/udev/rules.d/
 #   sudo udevadm control --reload-rules
 #   sudo udevadm trigger

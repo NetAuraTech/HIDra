@@ -48,3 +48,51 @@ jobs:
 
       - name: Clippy (deny warnings)
         run: cargo clippy --workspace --all-targets -- -D warnings
+
+  # The `.deb` package (ticket #23): build + validate the artifact on every
+  # PR. The package is the install path (one sudo: binaries + udev rule +
+  # systemd user unit + D-Bus activation file); building it here proves the
+  # packaging config stays in sync with the workspace.
+  deb:
+    name: .deb build + validate
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install system dependencies
+        # Same stack as the verify job (the Tauri UI links webkit2gtk), plus
+        # dpkg-dev for dpkg-deb (the .deb inspector) — cargo-deb itself is
+        # installed below.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential file pkg-config \
+            libwebkit2gtk-4.1-dev \
+            libxdo-dev libssl-dev \
+            libayatana-appindicator3-dev librsvg2-dev \
+            dpkg-dev
+
+      - name: Install cargo-deb
+        # Pinned for reproducible package builds (the .deb's control fields
+        # depend on the tool's behaviour).
+        run: cargo install cargo-deb --locked --version 3.8.0
+
+      - name: Build the .deb
+        run: cargo deb -p hidra-app
+
+      - name: Validate the .deb contents
+        # The packaging gate: binaries + unit + udev rule + D-Bus file at the
+        # right paths, the udev rule tracked as a conffile, maintainer scripts
+        # present (packaging/validate-deb.sh).
+        run: ./packaging/validate-deb.sh target/debian/hidra_*.deb
+
+      - name: Upload the .deb artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: hidra-deb
+          path: target/debian/*.deb
+          if-no-files-found: error
