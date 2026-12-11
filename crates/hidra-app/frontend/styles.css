@@ -260,6 +260,12 @@ section[hidden] {
   font-size: 0.8rem;
   padding: 0.15rem 0.35rem;
 }
+/* The arg dropdown (ticket #47): the human-readable key/macro picker takes
+   the room the old free-text code input had. */
+.map-table .action-cell select.arg {
+  flex: 1;
+  min-width: 6rem;
+}
 .map-table .action-cell input {
   flex: 1;
   min-width: 4rem;

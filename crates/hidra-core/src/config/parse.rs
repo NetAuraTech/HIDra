@@ -12,6 +12,15 @@ use crate::config::{MacroAction, MacroActionKind, MappingAction};
 /// Parse a key argument: a decimal evdev code (`30`) or a well-known name
 /// (`KEY_A`, `A`, `BTN_LEFT`). The evdev code space is what the Mapping
 /// engine and the uinput reinjection speak.
+///
+/// The CLI's wire-format authority: it accepts decimal codes for the WHOLE
+/// evdev space, plus this small well-known-name shortcut set. The frontend's
+/// action / key catalog (`crates/hidra-app/frontend/app.js`, `KEY_CODES` /
+/// `MOUSE_BUTTONS`) is the richer display superset (A–Z, 0–9, F1–F12,
+/// modifiers, navigation, symbols) — dropdown values are decimal codes, so
+/// whatever the UI can pick parses here unchanged. Keep the two from
+/// drifting: extend the frontend catalog first, then this name set if the
+/// CLI should learn the same shortcut (ticket #47).
 pub fn parse_key(arg: &str) -> anyhow::Result<u16> {
     if let Ok(code) = arg.parse::<u16>() {
         return Ok(code);
