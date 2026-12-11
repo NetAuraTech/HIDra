@@ -35,6 +35,15 @@ pub struct ActivationRuntime {
     /// The present Devices (the hot-plug surface). A hot-plug replaces or
     /// extends this set; the runtime re-Activates against it.
     devices: Vec<Box<dyn Device>>,
+    /// The daemon's running capture session (ticket #54, ADR-0002): the
+    /// host-side remap engine every Activation reloads — a Profile switch
+    /// (the app-switch trigger, the D-Bus activation, a hot-plug re-
+    /// Activation) moves the active Profile, and the capture session must
+    /// follow it in place (no restart, no re-grab). `None` when capture is
+    /// degraded or not started (the in-process tests); the reload is then a
+    /// no-op. Shared through an `Arc` so the D-Bus API's edit side and this
+    /// runtime reload the **same** session.
+    capture: Option<Arc<std::sync::Mutex<Option<crate::capture::DaemonCapture>>>>,
 }
 
 impl ActivationRuntime {
@@ -46,7 +55,23 @@ impl ActivationRuntime {
             manager: ProfileManager::open(root),
             history: Arc::new(WriteHistory::new()),
             devices,
+            capture: None,
         }
+    }
+
+    /// Attach the daemon's running capture session (ticket #54, ADR-0002):
+    /// every Activation (startup, hot-plug, app switch, the D-Bus edit-side
+    /// push) reloads the session's remap tables in place afterwards — the
+    /// host-side standard-button remap follows the active Profile without a
+    /// restart. `None` (the degraded state, ADR-0006) when capture could not
+    /// start: the reload is a no-op and the remap stays stored.
+    #[must_use]
+    pub fn with_capture(
+        mut self,
+        capture: Arc<std::sync::Mutex<Option<crate::capture::DaemonCapture>>>,
+    ) -> Self {
+        self.capture = Some(capture);
+        self
     }
 
     /// The write history (the UI's System tab reads it).
@@ -161,6 +186,10 @@ impl ActivationRuntime {
                 eprintln!("hidra-core: device-side re-arm skipped for {kind} ({error})");
             }
         }
+        // Ticket #54 (ADR-0002): the scoped push does not re-read the active
+        // Profile, so the capture reload rides it explicitly — the edited
+        // Profile's standard-button tables swap into the running engines.
+        self.reload_capture(profile);
         outcome
     }
 
@@ -210,7 +239,27 @@ impl ActivationRuntime {
         for (kind, error) in &rearm.failures {
             eprintln!("hidra-core: device-side re-arm skipped for {kind} ({error})");
         }
+        // Ticket #54 (ADR-0002): the host-side capture session follows the
+        // Activation — the pushed Profile's standard-button remap tables
+        // swap into the running engines in place, so the remap applies in
+        // real time (no restart, no re-grab). A no-op when capture is
+        // degraded / not started.
+        self.reload_capture(profile);
         outcome
+    }
+
+    /// Reload the running capture session from `profile` (the companion of
+    /// the push paths — [`Self::push`] and [`Self::push_profile_scoped`]):
+    /// the daemon's capture session (ticket #54) swaps the Profile's
+    /// standard-button remap tables into its running engines, so the remap
+    /// follows every Activation without a restart.
+    fn reload_capture(&self, profile: &Profile) {
+        let Some(capture) = self.capture.as_ref() else {
+            return; // degraded / not started (tests, headless)
+        };
+        if let Some(session) = capture.lock().unwrap().as_ref() {
+            session.reload(profile);
+        }
     }
 }
 

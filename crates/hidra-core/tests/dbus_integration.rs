@@ -833,6 +833,102 @@ async fn g915_and_prox_tab_edits_reach_the_device_over_dbus() {
     let _ = std::fs::remove_dir_all(&cfg_root);
 }
 
+/// The host-side capture reload over the wire (ticket #54, the host E2E
+/// defect): a `SetStandardMapping` / `ClearStandardMapping` edit driven over
+/// a **real bus** reloads the Core's running capture session — the session's
+/// Mapping engine decides with the new table on the next event, no restart.
+/// The session is built from engine slots (the reload half; the evdev grab +
+/// uinput pump are hardware-only, driven by the host E2E), and the observable
+/// is the engine's decision on a simulated captured event — the same
+/// in-memory seam the unit tests use.
+#[tokio::test]
+async fn standard_mapping_edit_reloads_the_capture_session_over_dbus() {
+    let Some(bus) = PrivateBus::start() else {
+        eprintln!("SKIP: dbus-daemon not available");
+        return;
+    };
+
+    let cfg_root = tmp_dir("capture-cfg");
+    // The reloadable session over one pointer-slot engine (the observable).
+    let pointer_engine = Arc::new(hidra_core::capture::mapping::MappingEngine::new());
+    let session = hidra_core::capture::daemon::DaemonCapture::with_slots(vec![(
+        Arc::clone(&pointer_engine),
+        false,
+    )]);
+    let capture = Arc::new(std::sync::Mutex::new(Some(session)));
+    let capture_for_server = Arc::clone(&capture);
+
+    let server_addr = bus.address.clone();
+    let cfg_for_server = cfg_root.clone();
+    let server = tokio::spawn(async move {
+        let api = hidra_core::db::CoreApi::new(&cfg_for_server)
+            .with_capture(Arc::clone(&capture_for_server));
+        let conn = hidra_core::db::serve(api, Some(&server_addr))
+            .await
+            .expect("serve claims the bus name");
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        drop(conn);
+    });
+
+    let client = zbus::connection::Builder::address(bus.address.as_str())
+        .build()
+        .await
+        .expect("client connection");
+    let fdo = DBusProxy::new(&client).await.expect("fdo proxy");
+    let make_name = || zbus::names::BusName::try_from(BUS_NAME).unwrap();
+    for _ in 0..100 {
+        if fdo.name_has_owner(make_name()).await.unwrap_or(false) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(fdo.name_has_owner(make_name()).await.unwrap());
+    let proxy = hidra_ui::Hidra1Proxy::new(&client)
+        .await
+        .expect("Hidra1 proxy");
+
+    // A simulated captured event: the Forward button (276) press. No
+    // mapping yet → it passes through untouched.
+    let forward_press = evdev::InputEvent::new(evdev::EventType::KEY.0, 276, 1);
+    assert_eq!(
+        pointer_engine.on_event(&forward_press),
+        hidra_core::capture::mapping::EventDecision::Pass(forward_press),
+        "no mapping: the Forward button passes through"
+    );
+
+    // The edit over the wire (the UI's toast path): persisted AND the
+    // running capture session reloaded — the next event already decides
+    // with the new table (Forward 276 → Right click 273), in real time.
+    proxy
+        .set_standard_mapping(276, "click", "273")
+        .await
+        .expect("SetStandardMapping");
+    assert_eq!(
+        pointer_engine.on_event(&forward_press),
+        hidra_core::capture::mapping::EventDecision::Inject(vec![
+            evdev::InputEvent::new(evdev::EventType::KEY.0, 273, 1)
+        ]),
+        "the edit reloaded the running capture session over the wire (ticket #54)"
+    );
+
+    // The clear over the wire: the button reports normally again, in real
+    // time — no restart.
+    proxy
+        .clear_standard_mapping(276)
+        .await
+        .expect("ClearStandardMapping");
+    assert_eq!(
+        pointer_engine.on_event(&forward_press),
+        hidra_core::capture::mapping::EventDecision::Pass(forward_press),
+        "the clear reloaded the running capture session over the wire"
+    );
+
+    drop(proxy);
+    drop(client);
+    server.abort();
+    let _ = std::fs::remove_dir_all(&cfg_root);
+}
+
 /// Read the G502 X's DPI back through the runtime's Device (the re-read of a
 /// pushed value — the observable the acceptance criterion names).
 fn assert_device_dpi(

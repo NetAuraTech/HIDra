@@ -342,6 +342,17 @@ pub struct CoreApi {
     /// emit `ActiveProfileChanged` / `DevicesChanged` — the signal context
     /// only exists inside a served call).
     connection: Mutex<Option<zbus::Connection>>,
+    /// The daemon's **running capture session** (ticket #54, ADR-0002): the
+    /// host-side remap engine the `run` command starts at boot. The D-Bus
+    /// edit side (the standard-mapping edits) and the Activation runtime (a
+    /// Profile switch) reload it through this handle so a remap lands in
+    /// real time — no restart, no re-grab. `None` when capture is degraded
+    /// (no /dev/uinput / no udev rule — ADR-0006: the daemon keeps serving,
+    /// the remap stays stored for when capture can run) or when no session
+    /// was ever started (the in-process tests). Shared through an `Arc` so
+    /// the served interface's `clone_api` copy and the daemon's wiring see
+    /// the same session.
+    capture: Arc<Mutex<Option<crate::capture::DaemonCapture>>>,
 }
 
 #[interface(name = "net.netauratech.hidra1")]
@@ -603,6 +614,10 @@ impl CoreApi {
         // The device-facing push (ADR-0004): immediate, best-effort per
         // Device (the runtime records every failure in its history).
         self.push_profile(&profile.id).await?;
+        // Ticket #54: the Activation moves the active Profile — the running
+        // capture session reloads the new Profile's remap tables in place
+        // (the host-side standard-button remap follows the switch too).
+        self.reload_capture();
         self.emit_active_profile_changed(&profile.id).await;
         Ok(())
     }
@@ -921,9 +936,12 @@ impl CoreApi {
 
     /// Bind a standard button (an evdev button code, e.g. `275` for the side
     /// button) to an action in the active Profile's host-side capture table
-    /// (ticket #20). Not device-facing: the `hidra capture` engine picks the
-    /// table up at its next start (the same contract as the CLI's
-    /// `mapping set`), so the edit only persists.
+    /// (ticket #20). Not device-facing over HID++: the remap rides the
+    /// **host-side capture engine** (ADR-0002) — the edit persists in the
+    /// Config store and the daemon's running capture session reloads it
+    /// immediately (ticket #54), so the remap applies in real time without a
+    /// restart. With capture degraded (no /dev/uinput / no udev rule) the
+    /// edit still persists and lands when capture can run (ADR-0006).
     pub async fn set_standard_mapping(
         &self,
         button: u16,
@@ -942,11 +960,16 @@ impl CoreApi {
             Ok(())
         })
         .await?;
+        // Ticket #54: the running capture session picks the new table up in
+        // place — the remap applies to the next event, no restart.
+        self.reload_capture();
         Ok(())
     }
 
     /// Remove a standard button's binding from the host-side capture table
-    /// (not device-facing — persists only).
+    /// (not device-facing over HID++): the edit persists and the daemon's
+    /// running capture session reloads immediately (ticket #54) — the button
+    /// reports normally again in real time.
     pub async fn clear_standard_mapping(&self, button: u16) -> Result<(), CoreError> {
         self.edit_active_profile(move |p| {
             p.g502_x
@@ -955,6 +978,9 @@ impl CoreApi {
             Ok(())
         })
         .await?;
+        // Ticket #54: the running capture session picks the cleared table up
+        // in place — no restart.
+        self.reload_capture();
         Ok(())
     }
 
@@ -1078,6 +1104,7 @@ impl CoreApi {
             quit: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             real_transport: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             connection: Mutex::new(None),
+            capture: Arc::new(Mutex::new(None)),
         };
         api.seed_default();
         api
@@ -1091,6 +1118,38 @@ impl CoreApi {
     pub fn with_runtime(mut self, runtime: Arc<Mutex<ProfileRuntime>>) -> Self {
         self.runtime = Some(runtime);
         self
+    }
+
+    /// Attach the daemon's **running capture session** (ticket #54,
+    /// ADR-0002): the host-side remap engine the `run` command started over
+    /// the managed Devices' evdev nodes. The D-Bus edit side reloads it when
+    /// a standard-mapping edit lands, and the Activation runtime reloads it
+    /// when the active Profile changes — the remap applies in real time, no
+    /// restart. `None` (the degraded state, ADR-0006) when capture could not
+    /// start: the edits still persist, they just do not reach a running
+    /// capture session (the System tab shows the exact fix command).
+    #[must_use]
+    pub fn with_capture(mut self, capture: Arc<Mutex<Option<crate::capture::DaemonCapture>>>) -> Self {
+        self.capture = capture;
+        self
+    }
+
+    /// Reload the running capture session from the **active** Profile
+    /// (ticket #54): the standard-button remap lands in real time when an
+    /// edit or an Activation moved the store. A no-op (and never an error)
+    /// when capture is degraded or not started — the edit already persisted
+    /// (the Config store is the source of truth), it just has no running
+    /// session to reload (ADR-0006 degradation).
+    fn reload_capture(&self) {
+        let guard = self.capture.lock().unwrap();
+        let Some(capture) = guard.as_ref() else {
+            return; // degraded / not started: the remap stays stored
+        };
+        let manager = self.manager();
+        let Ok(profile) = manager.active() else {
+            return; // the store is unreadable: nothing to reload from
+        };
+        capture.reload(&profile);
     }
 
     /// The shared quit flag (ticket #19): the daemon's run loop watches it
@@ -1143,6 +1202,7 @@ impl CoreApi {
             quit: Arc::clone(&self.quit),
             real_transport: Arc::clone(&self.real_transport),
             connection: Mutex::new(self.connection.lock().unwrap().clone()),
+            capture: Arc::clone(&self.capture),
         }
     }
 
@@ -1491,9 +1551,12 @@ impl CoreApi {
         .await
     }
 
-    /// Edit the active Profile and persist it (no push — the host-side edits:
-    /// the standard-button capture table and the Macros; the `hidra capture`
-    /// engine picks the table up at its next start). Returns the Profile id.
+    /// Edit the active Profile and persist it (no device-facing push — the
+    /// host-side edits: the standard-button capture table and the Macros).
+    /// Returns the Profile id. The standard-mapping edits reload the
+    /// daemon's running capture session right after (ticket #54); the Macro
+    /// edits do not (a Macro table swap rides the next standard-mapping
+    /// reload / Activation — the engines resolve ids lazily).
     async fn edit_active_profile(
         &self,
         f: impl FnOnce(&mut crate::config::Profile) -> Result<(), CoreError>,
@@ -2003,6 +2066,167 @@ mod tests {
         assert_eq!(state.firmware[0].kind, "key");
         api.clear_button_mapping(5).await.unwrap();
         assert!(api.get_g502_state().await.unwrap().firmware.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn a_standard_mapping_edit_reloads_the_running_capture_session() {
+        // Ticket #54 (the host E2E defect): a `SetStandardMapping` /
+        // `ClearStandardMapping` edit must reach the **running** capture
+        // session in real time — the session reloads its Mapping engine from
+        // the store, no restart. The observable is the in-memory
+        // `InputChannel` fake (the single test seam): after the edit, a
+        // simulated captured event decides with the new table.
+        let root = tmp_root("capture-reload");
+        // A capture session over two engines standing in for the pointer +
+        // keyboard slots (the daemon's real `start` owns the evdev half —
+        // hardware only; the reload half is what this test proves).
+        let pointer_engine = Arc::new(crate::capture::mapping::MappingEngine::new());
+        let session = crate::capture::daemon::DaemonCapture::with_slots(vec![
+            (Arc::clone(&pointer_engine), false),
+            (Arc::new(crate::capture::mapping::MappingEngine::new()), true),
+        ]);
+        let capture = Arc::new(Mutex::new(Some(session)));
+        let api = CoreApi::new(&root).with_capture(Arc::clone(&capture));
+
+        // No mapping yet: the Forward button (276) passes through.
+        let ev = evdev::InputEvent::new(evdev::EventType::KEY.0, 276, 1);
+        assert_eq!(
+            pointer_engine.on_event(&ev),
+            crate::capture::mapping::EventDecision::Pass(ev)
+        );
+
+        // The edit (the D-Bus surface the UI drives): persisted in the store
+        // AND the running session reloaded — the next event already decides
+        // with the new table (Forward 276 → Right click 273).
+        api.set_standard_mapping(276, "click", "273").await.unwrap();
+        assert_eq!(
+            pointer_engine.on_event(&ev),
+            crate::capture::mapping::EventDecision::Inject(vec![evdev::InputEvent::new(
+                evdev::EventType::KEY.0,
+                273,
+                1
+            )]),
+            "the edit reloaded the running capture session in real time"
+        );
+
+        // The clear: the button reports normally again, in real time.
+        api.clear_standard_mapping(276).await.unwrap();
+        assert_eq!(
+            pointer_engine.on_event(&ev),
+            crate::capture::mapping::EventDecision::Pass(ev),
+            "the clear reloaded the running capture session in real time"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn an_activation_reloads_the_running_capture_session() {
+        // Ticket #54: the Activation (a Profile switch) reloads the capture
+        // session's mappings for the **new** Profile — the remap follows the
+        // switch without a restart.
+        let root = tmp_root("capture-activation");
+        // Two Profiles with distinguishable standard-button mappings.
+        {
+            let manager = crate::profiles::ProfileManager::open(&root);
+            manager.create("Work").unwrap();
+            let mut p = manager.store().load_profile("default").unwrap();
+            p.g502_x.mappings.push(crate::config::Mapping {
+                input: crate::config::MappingInput::Button(276),
+                action: crate::config::MappingAction::Click { button: 273 },
+            });
+            manager.store().save_profile(&p).unwrap();
+            let mut p = manager.store().load_profile("work").unwrap();
+            p.g502_x.mappings.push(crate::config::Mapping {
+                input: crate::config::MappingInput::Button(276),
+                action: crate::config::MappingAction::Key { code: 48 },
+            });
+            manager.store().save_profile(&p).unwrap();
+        }
+        let pointer_engine = Arc::new(crate::capture::mapping::MappingEngine::new());
+        let session = crate::capture::daemon::DaemonCapture::with_slots(vec![
+            (Arc::clone(&pointer_engine), false),
+        ]);
+        let capture = Arc::new(Mutex::new(Some(session)));
+        let api = CoreApi::new(&root).with_capture(Arc::clone(&capture));
+        let ev = evdev::InputEvent::new(evdev::EventType::KEY.0, 276, 1);
+
+        // The default Profile is active: its mapping (276 → click 273) is
+        // what the session holds after the switch.
+        api.set_active_profile("default").await.unwrap();
+        assert_eq!(
+            pointer_engine.on_event(&ev),
+            crate::capture::mapping::EventDecision::Inject(vec![evdev::InputEvent::new(
+                evdev::EventType::KEY.0,
+                273,
+                1
+            )]),
+            "the Activation loaded the default Profile's mapping"
+        );
+
+        // Switch to Work: the session reloads with Work's mapping
+        // (276 → key 48) — the remap follows the Profile switch.
+        api.set_active_profile("work").await.unwrap();
+        assert_eq!(
+            pointer_engine.on_event(&ev),
+            crate::capture::mapping::EventDecision::Inject(vec![evdev::InputEvent::new(
+                evdev::EventType::KEY.0,
+                48,
+                1
+            )]),
+            "the Activation reloaded the session for the new Profile"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn the_runtime_activation_reloads_the_shared_capture_session() {
+        // Ticket #54 through the **Activation runtime** (the app-switch /
+        // hot-plug path): a runtime wired with the shared capture handle
+        // reloads the session on every push — the D-Bus edit side and the
+        // focus task drive the same session.
+        let root = tmp_root("capture-runtime");
+        let pointer_engine = Arc::new(crate::capture::mapping::MappingEngine::new());
+        let session = crate::capture::daemon::DaemonCapture::with_slots(vec![
+            (Arc::clone(&pointer_engine), false),
+        ]);
+        let capture = Arc::new(Mutex::new(Some(session)));
+        let runtime = Arc::new(Mutex::new(
+            crate::profiles::ActivationRuntime::new(&root, vec![Box::new(
+                crate::device::FakeDevice::g502x(),
+            )])
+            .with_capture(Arc::clone(&capture)),
+        ));
+        let ev = evdev::InputEvent::new(evdev::EventType::KEY.0, 276, 1);
+        // No mapping: passthrough.
+        assert_eq!(
+            pointer_engine.on_event(&ev),
+            crate::capture::mapping::EventDecision::Pass(ev)
+        );
+        // An edit persists + the D-Bus side reloads the session (the API
+        // holds the same handle the runtime does).
+        let api = CoreApi::new(&root).with_capture(Arc::clone(&capture));
+        api.set_standard_mapping(276, "click", "273").await.unwrap();
+        assert_eq!(
+            pointer_engine.on_event(&ev),
+            crate::capture::mapping::EventDecision::Inject(vec![evdev::InputEvent::new(
+                evdev::EventType::KEY.0,
+                273,
+                1
+            )])
+        );
+        // A runtime Activation (the app-switch trigger) re-pushes and
+        // reloads the session again — still the same table (idempotent).
+        runtime.lock().unwrap().activate_on_startup();
+        assert_eq!(
+            pointer_engine.on_event(&ev),
+            crate::capture::mapping::EventDecision::Inject(vec![evdev::InputEvent::new(
+                evdev::EventType::KEY.0,
+                273,
+                1
+            )]),
+            "the runtime Activation reloads the shared session (idempotent)"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

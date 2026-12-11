@@ -329,17 +329,26 @@ async fn run() -> anyhow::Result<()> {
     }
     let focus_state: hidra_core::focus::SharedFocusState =
         std::sync::Arc::new(hidra_core::focus::FocusState::default());
-    let focus_runtime = std::sync::Arc::new(std::sync::Mutex::new(ProfileRuntime::new(
-        root.clone(),
-        Vec::new(),
-    )));
+    // The shared capture-session handle (ticket #54, ADR-0002): created
+    // **before** the runtime + the API so both are wired with the same
+    // handle from the start — the session itself is started below (once the
+    // active Profile is known) and moved into the handle; every trigger
+    // (the D-Bus edit side, the Activation runtime) reloads through it.
+    let capture: std::sync::Arc<std::sync::Mutex<Option<hidra_core::capture::DaemonCapture>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(None));
+    let focus_runtime = std::sync::Arc::new(std::sync::Mutex::new(
+        ProfileRuntime::new(root.clone(), Vec::new()).with_capture(std::sync::Arc::clone(&capture)),
+    ));
     // The API is built first so the focus task can move its per-app state
     // (the UI reads it through `GetPerAppState`). The shared runtime is
     // attached so the D-Bus edit side pushes immediately through it
-    // (ADR-0004 — the Core owns every device-facing push).
+    // (ADR-0004 — the Core owns every device-facing push), and the shared
+    // capture handle so the standard-mapping edits reload the running
+    // capture session (ticket #54).
     let api = std::sync::Arc::new(
         CoreApi::with_focus_state(root.clone(), std::sync::Arc::clone(&focus_state))
-            .with_runtime(std::sync::Arc::clone(&focus_runtime)),
+            .with_runtime(std::sync::Arc::clone(&focus_runtime))
+            .with_capture(std::sync::Arc::clone(&capture)),
     );
     // The D-Bus edit side pushes over the **real transport** when a live
     // Device is present (the runtime's `Device` seam has no production
@@ -371,6 +380,57 @@ async fn run() -> anyhow::Result<()> {
         per_app,
         std::sync::Arc::clone(&focus_runtime),
     );
+
+    // Ticket #54 (ADR-0002): start the host-side capture session — the
+    // remap engine the standard-button mappings ride. The `capture`
+    // subcommand is the one-shot path; the daemon's `run` command (the
+    // production path) starts the same session here so a `SetStandardMapping`
+    // / `ClearStandardMapping` edit (or a Profile switch) applies in real
+    // time, without a restart. Degrades gracefully (ADR-0006): no
+    // /dev/uinput / no udev rule → the System tab shows the exact fix
+    // command (ticket #22's error state), the daemon keeps serving, and the
+    // remap stays stored for when capture can run. The session is moved into
+    // the shared handle the API and the Activation runtime already hold —
+    // every trigger reloads through it.
+    {
+        let manager = ProfileManager::open(root.clone());
+        match manager.active() {
+            Ok(profile) => match hidra_core::capture::start_daemon_capture(&profile, |device, extra| {
+                let name = device.name().unwrap_or("hidra");
+                let mut keys: evdev::AttributeSet<evdev::KeyCode> = device
+                    .supported_keys()
+                    .map(|k| k.iter().collect())
+                    .unwrap_or_default();
+                for code in extra.iter() {
+                    keys.insert(code);
+                }
+                let axes: evdev::AttributeSet<evdev::RelativeAxisCode> = device
+                    .supported_relative_axes()
+                    .map(|a| a.iter().collect())
+                    .unwrap_or_default();
+                UinputChannel::with_capabilities(&format!("hidra-{name}"), &keys, &axes)
+            }) {
+                Ok(Some(session)) => {
+                    eprintln!(
+                        "hidra-core: capture session running over {} device(s) — \
+                         standard-button remaps apply in real time (ticket #54)",
+                        session.len()
+                    );
+                    *capture.lock().unwrap() = Some(session);
+                }
+                Ok(None) => {
+                    // Degraded (logged inside `start`): the daemon serves,
+                    // the remaps stay stored (ADR-0006).
+                }
+                Err(e) => {
+                    eprintln!("hidra-core: capture session degraded ({e})");
+                }
+            },
+            Err(e) => {
+                eprintln!("hidra-core: capture session not started ({e}) — remaps stay stored");
+            }
+        }
+    }
 
     // Device states (ticket #19): the present Devices with their live/offline
     // state and battery — the tray's battery line and the UI's offline badge.

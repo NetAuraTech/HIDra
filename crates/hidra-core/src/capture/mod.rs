@@ -15,12 +15,20 @@
 //! - the **session** ([`session`]) + **node enumeration** ([`nodes`]) — the
 //!   real grab/read/reinject loop and the `/dev/input` discovery, hardware
 //!   only (never run in `cargo test`).
+//!
+//! The **daemon's capture session** ([`daemon`], ticket #54) wires the
+//! session into the `run` command: the grabbed devices + reloadable engines
+//! the daemon starts at boot and reloads on an edit / Activation — the
+//! graceful-degradation half is hardware-only, the reload half is unit-tested
+//! on the in-memory fake.
 
+pub mod daemon;
 pub mod macro_engine;
 pub mod mapping;
 pub mod nodes;
 pub mod session;
 
+pub use daemon::{DaemonCapture, DaemonCaptureError, start as start_daemon_capture};
 pub use macro_engine::{MacroEngine, MacroStep};
 pub use mapping::{EventDecision, MappingEngine};
 pub use session::{

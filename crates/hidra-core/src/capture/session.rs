@@ -27,6 +27,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::path::Path;
+use std::sync::Arc;
 
 use evdev::{Device, InputEvent};
 
@@ -52,29 +53,50 @@ pub enum CaptureError {
 
 /// One captured device: its evdev node, its own reinjection channel, and the
 /// Mapping engine that decides what to reinject for it.
+///
+/// The engine is held behind an `Arc` (ticket #54): the daemon's capture
+/// session shares it with its reload handle, so an edit / Activation swaps
+/// the active table **under a running pump** — no restart, no re-grab. The
+/// one-shot `capture` subcommand builds it immutably through
+/// [`session_from_profile`].
 pub struct CapturedDevice<C: InputChannel> {
     /// The evdev device (opened; grabbed by [`CaptureSession::run`]).
     device: Device,
     /// The device's own uinput channel (mirrors this device's capabilities).
     channel: C,
-    /// The Mapping engine for this device's remap table.
-    mapping: MappingEngine,
+    /// The Mapping engine for this device's remap table (shared with the
+    /// daemon's reload handle — see the struct docs).
+    mapping: Arc<MappingEngine>,
 }
 
 impl<C: InputChannel> CapturedDevice<C> {
     /// Build a captured device from an opened evdev node, its reinjection
     /// channel, the device's remap table, and the Macro table those mappings
     /// may reference.
+    #[must_use]
     pub fn new(
         device: Device,
         channel: C,
         mappings: &[Mapping],
         macros: &HashMap<String, Macro>,
     ) -> Self {
+        Self::with_engine(
+            device,
+            channel,
+            Arc::new(MappingEngine::from_mappings(mappings, macros)),
+        )
+    }
+
+    /// Build a captured device over an **already-shared** Mapping engine —
+    /// the daemon's capture session (ticket #54) shares the engine with its
+    /// reload handle, so the pump reads decisions through the same engine the
+    /// edit / Activation paths reload.
+    #[must_use]
+    pub fn with_engine(device: Device, channel: C, mapping: Arc<MappingEngine>) -> Self {
         Self {
             device,
             channel,
-            mapping: MappingEngine::from_mappings(mappings, macros),
+            mapping,
         }
     }
 
@@ -91,8 +113,16 @@ impl<C: InputChannel> CapturedDevice<C> {
     }
 
     /// The reinjection channel (tests read it back).
+    #[must_use]
     pub fn channel(&self) -> &C {
         &self.channel
+    }
+
+    /// The device's Mapping engine (the daemon's reload handle holds the
+    /// same `Arc` — ticket #54).
+    #[must_use]
+    pub fn mapping(&self) -> &Arc<MappingEngine> {
+        &self.mapping
     }
 
     /// The Mapping engine's decision for one event, applied to the channel

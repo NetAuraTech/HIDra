@@ -46,12 +46,28 @@ pub enum EventDecision {
 /// Built from the active Profile's `key_mappings` (G915) / `mappings`
 /// (G502 X) and its `macros` map; the capture loop feeds it every captured
 /// event and reinjects the decisions on the [`InputChannel`](crate::input::InputChannel).
-#[derive(Debug, Clone, Default)]
+///
+/// Interiorly mutable (ticket #54): the daemon's capture session
+/// ([`crate::capture::daemon`]) **swaps the active table in place** when the
+/// active Profile changes (an Activation) or a standard-mapping edit lands —
+/// a rebuild on the fly, no restart and no re-grab. Every other consumer
+/// keeps the immutable `from_mappings` contract.
+#[derive(Debug)]
 pub struct MappingEngine {
-    /// The remap table: input code → action.
-    table: Vec<(u16, MappingAction)>,
+    /// The remap table: input code → action. Swapped in place by the
+    /// daemon's capture session on an edit / Activation (ticket #54).
+    table: std::sync::RwLock<Vec<(u16, MappingAction)>>,
     /// The Profile's Macros, keyed by id (resolved for `MappingAction::Macro`).
-    macros: std::collections::HashMap<String, Macro>,
+    macros: std::sync::RwLock<std::collections::HashMap<String, Macro>>,
+}
+
+impl Default for MappingEngine {
+    fn default() -> Self {
+        Self {
+            table: std::sync::RwLock::new(Vec::new()),
+            macros: std::sync::RwLock::new(std::collections::HashMap::new()),
+        }
+    }
 }
 
 impl MappingEngine {
@@ -74,16 +90,33 @@ impl MappingEngine {
             .map(|m| (input_code(&m.input), m.action.clone()))
             .collect();
         Self {
-            table,
-            macros: macros.clone(),
+            table: std::sync::RwLock::new(table),
+            macros: std::sync::RwLock::new(macros.clone()),
         }
+    }
+
+    /// Swap this engine's active table + Macro set for another Profile's, in
+    /// place (ticket #54): the daemon's capture session rebuilds the engines
+    /// on an Activation / standard-mapping edit while the pump threads keep
+    /// reading events through the same handles — no restart, no re-grab.
+    pub fn reload_from(
+        &self,
+        mappings: &[Mapping],
+        macros: &std::collections::HashMap<String, Macro>,
+    ) {
+        let table: Vec<(u16, MappingAction)> = mappings
+            .iter()
+            .map(|m| (input_code(&m.input), m.action.clone()))
+            .collect();
+        *self.table.write().unwrap() = table;
+        *self.macros.write().unwrap() = macros.clone();
     }
 
     /// The code of a Mapping's input (a key and a button share the `EV_KEY`
     /// space; only the semantic role differs).
     #[must_use]
-    pub fn mappings(&self) -> &[(u16, MappingAction)] {
-        &self.table
+    pub fn mappings(&self) -> Vec<(u16, MappingAction)> {
+        self.table.read().unwrap().clone()
     }
 
     /// Decide what to do with one captured event.
@@ -92,11 +125,16 @@ impl MappingEngine {
         if event.event_type() != EventType::KEY {
             return EventDecision::Pass(*event);
         }
+        // The action is cloned out under the read lock (a reload may swap the
+        // table at any moment — ticket #54); the decision is then built on
+        // the owned copy, never holding the lock across the match.
         let action = self
             .table
+            .read()
+            .unwrap()
             .iter()
             .find(|(code, _)| *code == event.code())
-            .map(|(_, action)| action);
+            .map(|(_, action)| action.clone());
         let Some(action) = action else {
             return EventDecision::Pass(*event);
         };
@@ -106,20 +144,24 @@ impl MappingEngine {
                 // A Macro's full sequence ran on the press; the release has
                 // nothing left to inject.
                 MappingAction::Macro { .. } | MappingAction::None => EventDecision::Drop,
-                other => EventDecision::Inject(vec![key_event(action_code(other), 0)]),
+                other => EventDecision::Inject(vec![key_event(action_code(&other), 0)]),
             },
             1 => match action {
                 MappingAction::Key { code } | MappingAction::Click { button: code } => {
-                    EventDecision::Inject(vec![key_event(*code, 1)])
+                    EventDecision::Inject(vec![key_event(code, 1)])
                 }
-                MappingAction::Macro { id } => match self.macros.get(id) {
-                    // The Macro's full action sequence (ordered press/release
-                    // + delays) — fired on the press, Core-only.
-                    Some(macro_) => EventDecision::ReplayMacro(
-                        crate::capture::macro_engine::MacroEngine::new().sequence(macro_),
-                    ),
-                    None => EventDecision::Drop,
-                },
+                MappingAction::Macro { id } => {
+                    let macro_ = self.macros.read().unwrap().get(&id).cloned();
+                    match macro_ {
+                        // The Macro's full action sequence (ordered
+                        // press/release + delays) — fired on the press,
+                        // Core-only.
+                        Some(macro_) => EventDecision::ReplayMacro(
+                            crate::capture::macro_engine::MacroEngine::new().sequence(&macro_),
+                        ),
+                        None => EventDecision::Drop,
+                    }
+                }
                 MappingAction::None => EventDecision::Drop,
             },
             _ => EventDecision::Drop, // autorepeat of a mapped input
