@@ -382,3 +382,141 @@ section[hidden] {
   width: 100%;
   margin: 0.25rem 0 0.35rem;
 }
+
+/* ---------------------------------------------------------------- System tab + wizard (ticket #22) */
+
+/* The banner kinds (ticket #22, spec §6 US 56–59): the missing-rights red
+   banner (err), the conflicting-manager orange banner (warn — the default
+   tint), the dismissible conflict banner (a × close button). */
+.banner.err {
+  background: color-mix(in srgb, var(--danger) 12%, var(--bg));
+  color: var(--danger);
+  border: 1px solid color-mix(in srgb, var(--danger) 40%, transparent);
+}
+.banner.dismissible {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+.banner.dismissible .banner-text {
+  flex: 1;
+}
+.banner-close {
+  padding: 0 0.4rem;
+  line-height: 1.2;
+  border-radius: 999px;
+}
+/* The exact command to copy (the red banner + the wizard's udev step). */
+.banner-command {
+  display: block;
+  margin: 0.3rem 0;
+  padding: 0.3rem 0.5rem;
+  background: var(--bg);
+  border: 1px solid var(--bg-alt);
+  border-radius: 6px;
+  font-family: ui-monospace, monospace;
+  font-size: 0.8rem;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+/* The System tab's checklist: one row per state (badge + name + detail +
+   fix button / command). */
+.checklist {
+  list-style: none;
+  margin: 0.25rem 0 1rem;
+  padding: 0;
+}
+.checklist li {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.4rem 0.5rem;
+  flex-wrap: wrap;
+}
+.checklist .check {
+  font-size: 0.9rem;
+}
+.checklist .hint {
+  flex: 1;
+  margin: 0;
+}
+.checklist .banner-command {
+  flex-basis: 100%;
+}
+
+/* The write history's failed-result row tint. */
+#history-table .result-failed {
+  color: var(--danger);
+}
+
+/* The System tab's device info list. */
+.sysdevices {
+  list-style: none;
+  margin: 0.25rem 0 1rem;
+  padding: 0;
+}
+.sysdevices li {
+  display: flex;
+  gap: 0.5rem;
+  align-items: baseline;
+  padding: 0.3rem 0.5rem;
+  flex-wrap: wrap;
+}
+.sysdevices .hint {
+  margin: 0;
+}
+
+/* The onboarding wizard (ticket #22): a modal overlay over the whole window
+   (first launch only — the System tab is the permanent entry point). */
+.wizard-overlay {
+  position: fixed;
+  inset: 0;
+  background: rgb(0 0 0 / 45%);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 20;
+}
+.wizard {
+  background: var(--bg);
+  border-radius: 10px;
+  padding: 1rem 1.25rem;
+  width: min(34rem, calc(100% - 2rem));
+  max-height: 85vh;
+  overflow-y: auto;
+  box-shadow: 0 8px 32px rgb(0 0 0 / 35%);
+}
+.wizard .row h2 {
+  flex: 1;
+}
+.wizard-nav {
+  margin-top: 0.75rem;
+  gap: 0.5rem;
+}
+.wizard-nav .spacer {
+  flex: 1;
+}
+.wizard #wizard-body {
+  margin: 0.5rem 0;
+}
+.wizard #wizard-body .sysdevices,
+.wizard #wizard-body .hint {
+  margin-left: 0;
+}
+.wizard button {
+  margin-top: 0.35rem;
+}
+
+/* The PRO X EQ note: the change applies at the next power-cycle (the
+   firmware's EEPROM-apply contract — no real-time apply path exists). */
+.eq-boot-note {
+  border-left: 3px solid var(--accent);
+  padding-left: 0.6rem;
+}
+
+/* The success-tinted toast (the System tab's fix outcomes). */
+.toast.ok {
+  background: color-mix(in srgb, var(--accent) 14%, var(--bg));
+  color: var(--fg);
+}

@@ -14,6 +14,13 @@
 //!   battery (the tray's battery line + the UI's offline badge).
 //! - `GetConflicts` — the competing HID++ managers currently running (the
 //!   UI's conflict banner, spec §5).
+//! - `GetSystemState` — the System tab + wizard's checklist state (ticket
+//!   #22): the udev rule / extension / linger / conflict badges, each with
+//!   its exact fix command.
+//! - `GetWriteHistory` — the write history (device, feature, result, time):
+//!   every attempted feature write the Activation runtime performed or
+//!   attempted (the System tab's history; a failed push lands here, never
+//!   silently dropped — ADR-0004).
 //!
 //! Edit side (the UI is a pure client — ADR-0004: the Core owns every push):
 //! every edit persists through the Config store and, where it is
@@ -25,6 +32,12 @@
 //!   is undeletable; activating pushes the Profile to the present Devices).
 //! - `SetProfileBindings` — the Binding editor's save (multi-app,
 //!   case-insensitive; wildcards refused).
+//! - System tab + wizard (ticket #22): `FixUdevRule` (offers the exact
+//!   single sudo — the Core is rootless, ADR-0006), `FixExtension`
+//!   (re-installs the bundled artifact + best-effort Shell enable, warning of
+//!   the one-time Shell restart), `SetLinger` (enable/disable the user's
+//!   linger through `loginctl`). The wizard and the System tab drive the same
+//!   methods (one implementation, two faces).
 //! - G502 X tab (ticket #20): `GetG502State` / `GetOnboardState` (the tab's
 //!   reads) and `SetDpi` / `SetPollingRate` / `SetHiresWheel` /
 //!   `SetButtonMapping` / `ClearButtonMapping` / `SetStandardMapping` /
@@ -89,7 +102,8 @@ impl CoreError {
 }
 
 /// A present Device as the UI reads it (the tray's battery line, the UI's
-/// offline badge — spec §6 degradation states).
+/// offline badge — spec §6 degradation states; the System tab's device info
+/// — ticket #22: serial, firmware, live Channel, receiver).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, zbus::Type)]
 pub struct DeviceInfo {
     /// The Device kind, display form ("G915", "G502 X", "PRO X").
@@ -103,6 +117,15 @@ pub struct DeviceInfo {
     /// The battery line read on the live Channel ("", when offline or
     /// unreadable).
     pub battery: String,
+    /// The firmware version (main application) read on the live Channel
+    /// ("", when offline or unreadable) — the System tab's device info.
+    pub firmware: String,
+    /// The live Channel's node the Device answered on ("", when offline or
+    /// unreadable) — the System tab's device info.
+    pub channel: String,
+    /// The receiver the Device is paired to ("", when unreadable) — the
+    /// System tab's device info.
+    pub receiver: String,
 }
 
 /// A competing HID++ manager currently running (spec §5: startup conflict
@@ -113,6 +136,24 @@ pub struct ConflictInfo {
     pub name: String,
     /// The matching process name found in the process table.
     pub process: String,
+}
+
+/// One write-history entry as the System tab reads it (ticket #22): a
+/// flattened [`crate::profiles::history::WriteEntry`] — the device (kind +
+/// serial), the feature, the result, and the time (Unix epoch ms).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, zbus::Type)]
+pub struct WriteEntryInfo {
+    /// The Device kind the write targeted ("G915" / "G502 X" / "PRO X" — the
+    /// display form the tray's battery lines use).
+    pub kind: String,
+    /// The Device serial the write targeted.
+    pub serial: String,
+    /// The HID++ feature id written (e.g. `0x2201` ADJUSTABLE DPI).
+    pub feature: u16,
+    /// The result: `"ok"` or `"failed: <reason>"`.
+    pub result: String,
+    /// When the attempt was made (Unix epoch milliseconds).
+    pub at_ms: u64,
 }
 
 /// One Binding as the UI reads it (the Binding editor's chips).
@@ -273,6 +314,18 @@ pub struct CoreApi {
     /// The shared Activation runtime the edit-side methods push through
     /// (ADR-0004: the Core owns every device-facing push; the UI only asks).
     runtime: Option<Arc<Mutex<ProfileRuntime>>>,
+    /// The System tab + wizard's checklist state (ticket #22): the four
+    /// badges (udev rule / extension / linger / conflict). The daemon
+    /// refreshes the host facts (the udev rule's on-disk presence, the
+    /// linger marker) and the fixes run through it — one implementation, two
+    /// faces (the wizard and the System tab share these methods). Shared
+    /// through an `Arc` so the served interface's `clone_api` copy reads the
+    /// same state the daemon's refresh moves.
+    checklist: Arc<Mutex<crate::system::Checklist>>,
+    /// The lingering-fix command runner (ticket #22): the production backend
+    /// shells out to `loginctl`; the tests inject the in-memory fake (the
+    /// single test seam — observe external behavior only).
+    runner: Arc<Mutex<Box<dyn crate::system::CommandRunner>>>,
     /// Set when the tray's "Quit" fires: the daemon exits cleanly (the
     /// signal's `Quit` method is the only way to stop the Core from the UI).
     quit: Arc<std::sync::atomic::AtomicBool>,
@@ -377,6 +430,106 @@ impl CoreApi {
                 app_ids: b.app_ids,
             })
             .collect())
+    }
+
+    // ------------------------------------------------------------------
+    // System tab + onboarding wizard (ticket #22): the four checklist
+    // badges and their fixes. One implementation, two faces — the wizard and
+    // the System tab drive these same methods (the statuses live in the
+    // shared `Checklist`, refreshed by the daemon; the fixes run through the
+    // injected seams).
+    // ------------------------------------------------------------------
+
+    /// The System tab + wizard's read state (ticket #22): the udev rule /
+    /// extension / linger / conflict badges, each with its exact fix command.
+    /// The conflict badge reads the process table live (the `/proc` scan);
+    /// the extension-reachable badge mirrors the per-app state the daemon's
+    /// focus task moves.
+    pub async fn get_system_state(&self) -> Result<crate::system::SystemState, CoreError> {
+        let conflicts = self.get_conflicts().await?;
+        let extension_reachable =
+            matches!(&*self.per_app.lock().unwrap(), PerAppState::Active);
+        let checklist = self.checklist.lock().unwrap();
+        Ok(checklist.state(
+            !conflicts.is_empty(),
+            extension_reachable,
+            checklist.extension_installed(),
+        ))
+    }
+
+    /// The write history (ticket #22): every attempted feature write the
+    /// Activation runtime performed or attempted — device (kind + serial),
+    /// feature, result, time. A failed push lands here (the System tab
+    /// surfaces it; the next Activation retries — ADR-0004). Empty when no
+    /// push has run yet (a fresh store).
+    pub async fn get_write_history(&self) -> Result<Vec<WriteEntryInfo>, CoreError> {
+        let Some(runtime) = self.runtime.clone() else {
+            return Ok(Vec::new()); // no runtime wired (tests / headless)
+        };
+        let entries = runtime.lock().unwrap().history().entries();
+        Ok(entries
+            .into_iter()
+            .map(|e| WriteEntryInfo {
+                kind: e.kind.to_string(),
+                serial: e.serial,
+                feature: e.feature,
+                result: match e.outcome {
+                    crate::profiles::Outcome::Ok => "ok".to_string(),
+                    crate::profiles::Outcome::Failed(msg) => format!("failed: {msg}"),
+                },
+                at_ms: e.at_ms,
+            })
+            .collect())
+    }
+
+    /// Fix the udev rule (ticket #22, ADR-0006): the Core is **rootless**, so
+    /// the privileged install is *offered* as the exact single-sudo command
+    /// (the UI shows it to copy) and the intent is recorded in the global
+    /// config. Returns the outcome (the command text + a replug hint).
+    pub async fn fix_udev_rule(&self) -> Result<crate::system::FixOutcome, CoreError> {
+        let store = self.store.lock().unwrap().clone();
+        let checklist = self.checklist.lock().unwrap();
+        checklist
+            .fix_udev(&store)
+            .map_err(|e| CoreError::Config(format!("udev fix failed: {e}")))
+    }
+
+    /// Fix the extension (ticket #22): (re-)install the bundled artifact
+    /// into the user's Shell extensions dir, then best-effort enable it in
+    /// the running Shell. A fresh install warns of the one-time Shell restart
+    /// (spec §7 — the message carries it). The Shell-enable await runs
+    /// **outside** the checklist lock (the D-Bus dispatch future must stay
+    /// `Send`).
+    pub async fn fix_extension(&self) -> Result<crate::system::FixOutcome, CoreError> {
+        let store = self.store.lock().unwrap().clone();
+        // The artifact install is synchronous (a file copy + the config
+        // record); the guard is dropped before the Shell-enable await.
+        let outcome = {
+            let checklist = self.checklist.lock().unwrap();
+            checklist.fix_extension(&store)
+        };
+        let mut outcome = outcome.map_err(|e| CoreError::Config(format!("extension fix failed: {e}")))?;
+        if outcome.status == "installed" {
+            // Best-effort activation in the running Shell; a freshly copied
+            // extension is not always visible to it, hence the restart
+            // warning the outcome already carries (spec §7).
+            if let Err(e) = crate::focus::install::enable_in_shell(None).await {
+                outcome.message = format!("{} (Shell enable skipped: {e})", outcome.message);
+            }
+        }
+        Ok(outcome)
+    }
+
+    /// Set the user's linger state (ticket #22, ADR-0006): `enable = true`
+    /// runs `loginctl enable-linger <user>` (the wizard's default-on step,
+    /// checkable off), `false` disables it. The exact command rides the
+    /// SystemState's `linger_fix` for the UI to show.
+    pub async fn set_linger(&self, enable: bool) -> Result<crate::system::FixOutcome, CoreError> {
+        let mut runner = self.runner.lock().unwrap();
+        let checklist = self.checklist.lock().unwrap();
+        checklist
+            .fix_linger(runner.as_mut(), enable)
+            .map_err(|e| CoreError::Config(format!("linger fix failed: {e}")))
     }
 
     // ------------------------------------------------------------------
@@ -920,6 +1073,8 @@ impl CoreApi {
             })),
             devices: Arc::new(Mutex::new(Vec::new())),
             runtime: None,
+            checklist: Arc::new(Mutex::new(crate::system::Checklist::new())),
+            runner: Arc::new(Mutex::new(Box::new(crate::system::ShellRunner))),
             quit: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             real_transport: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             connection: Mutex::new(None),
@@ -983,6 +1138,8 @@ impl CoreApi {
             per_app: Arc::clone(&self.per_app),
             devices: Arc::clone(&self.devices),
             runtime: self.runtime.clone(),
+            checklist: Arc::clone(&self.checklist),
+            runner: Arc::clone(&self.runner),
             quit: Arc::clone(&self.quit),
             real_transport: Arc::clone(&self.real_transport),
             connection: Mutex::new(self.connection.lock().unwrap().clone()),
@@ -1654,6 +1811,9 @@ mod tests {
             serial: "7C61EB01".into(),
             online: true,
             battery: "79%".into(),
+            firmware: "MPM 27.00.B0016".into(),
+            channel: "/dev/hidraw5".into(),
+            receiver: "PowerPlay (c53a)".into(),
         }]);
 
         // ...and the served interface (what `ListDevices` reads) sees it.
@@ -1900,6 +2060,133 @@ mod tests {
             }
             self.inner.write(feature, register, data)
         }
+    }
+
+    #[tokio::test]
+    async fn system_state_and_write_history_surface_the_system_tab_observables() {
+        // Ticket #22: the System tab + wizard read the checklist state and
+        // the write history over the D-Bus API. The runtime is wired over
+        // fakes (the single test seam): one successful push + one offline
+        // failure land in the history (device, feature, result, time); the
+        // checklist state carries the exact fix commands; the conflict badge
+        // follows the process table (no manager on this box → false).
+        let root = tmp_root("systemstate");
+        let runtime = Arc::new(Mutex::new(crate::profiles::ActivationRuntime::new(
+            &root,
+            vec![Box::new(crate::device::FakeDevice::g502x())],
+        )));
+        let api = CoreApi::new(&root).with_runtime(Arc::clone(&runtime));
+
+        // The read state degrades honestly: no Devices were ever pushed here
+        // except through the runtime, so the history is empty until an edit
+        // pushes.
+        let state = api.get_system_state().await.unwrap();
+        assert_eq!(state.extension_version, hidra_ext::EXTENSION_VERSION);
+        assert!(!state.conflict, "no competing manager runs in CI");
+        // The linger fix is the exact ADR-0006 command for the current user.
+        if !state.linger {
+            assert!(state.linger_fix.starts_with("loginctl enable-linger"));
+        } else {
+            assert!(state.linger_fix.is_empty());
+        }
+
+        // A device-facing edit pushes (the fake absorbs it) and the history
+        // records the attempt with its timestamp.
+        api.set_dpi(3200).await.unwrap();
+        let history = api.get_write_history().await.unwrap();
+        assert!(!history.is_empty(), "the push landed in the write history");
+        let entry = history
+            .iter()
+            .find(|e| e.feature == crate::profiles::activate::FEATURE_ADJUSTABLE_DPI)
+            .expect("the DPI write is recorded");
+        assert_eq!(entry.kind, "G502 X");
+        assert_eq!(entry.result, "ok");
+        assert!(entry.at_ms > 0, "the history entry carries a time");
+
+        // An offline Device's push fails: the failure lands in the history
+        // (the System tab surfaces it; the toast path is the D-Bus error).
+        {
+            let mut rt = runtime.lock().unwrap();
+            let g502 = rt
+                .devices_mut()
+                .iter_mut()
+                .find(|d| d.kind() == crate::device::DeviceKind::G502X)
+                .unwrap();
+            crate::device::Device::set_online(g502.as_mut(), false);
+        }
+        let err = api.set_dpi(1600).await.expect_err("the offline push fails");
+        assert!(matches!(err, CoreError::Device(_)));
+        let history = api.get_write_history().await.unwrap();
+        assert!(
+            history.iter().any(|e| e.result.starts_with("failed")),
+            "the failed push is recorded, never dropped silently: {history:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A test [`CommandRunner`](crate::system::CommandRunner) that records
+    /// every call into a shared log (the seam the D-Bus test drives — no
+    /// system state touched).
+    #[derive(Default)]
+    struct RecordingRunner {
+        calls: Arc<Mutex<CallLog>>,
+    }
+
+    /// One recorded `loginctl` invocation: the program and its args.
+    type CallLog = Vec<(String, Vec<String>)>;
+
+    impl crate::system::CommandRunner for RecordingRunner {
+        fn run(&mut self, program: &str, args: &[&str]) -> Result<(), String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((program.to_string(), args.iter().map(|a| a.to_string()).collect()));
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn the_linger_fix_runs_through_the_injected_runner_seam() {
+        // Ticket #22: `SetLinger` runs `loginctl enable-linger <user>`
+        // through the injected `CommandRunner` (the recording fake observes
+        // the call — no system state touched; the single test seam).
+        let root = tmp_root("linger-seam");
+        let api = CoreApi::new(&root);
+        let calls: Arc<Mutex<CallLog>> = Arc::new(Mutex::new(Vec::new()));
+        {
+            let mut runner = api.runner.lock().unwrap();
+            *runner = Box::new(RecordingRunner {
+                calls: Arc::clone(&calls),
+            });
+        }
+        let outcome = api.set_linger(true).await.unwrap();
+        // The marker is absent on the test box (→ the fix runs loginctl) or
+        // already enabled (→ "already", no call). Either way the outcome is
+        // honest and, when a change was needed, the seam saw the exact call.
+        assert!(
+            ["enabled", "already"].contains(&outcome.status.as_str()),
+            "unexpected outcome: {outcome:?}"
+        );
+        let calls = calls.lock().unwrap();
+        if outcome.status == "enabled" {
+            assert_eq!(
+                calls.len(),
+                1,
+                "exactly one loginctl call: {calls:?}"
+            );
+            assert_eq!(calls[0].0, "loginctl");
+            assert_eq!(calls[0].1[0], "enable-linger");
+            assert_eq!(calls[0].1[1], api_checklist_user(&api));
+        } else {
+            assert!(calls.is_empty(), "no call when already enabled");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The user name the API's checklist fixes linger for.
+    fn api_checklist_user(api: &CoreApi) -> String {
+        let checklist = api.checklist.lock().unwrap();
+        checklist.user().to_string()
     }
 
     #[tokio::test]

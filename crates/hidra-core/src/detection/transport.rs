@@ -642,7 +642,11 @@ pub async fn write_prox_eq_gains(gains: &[i8]) -> anyhow::Result<()> {
         software_id: target.channel().get_sw_id(),
     };
     let mut payload = [0u8; 16];
-    payload[0] = 0x02; // Solaar's write_prefix_bytes
+    // Solaar's write_prefix_bytes, decoded: the prefix's first byte is the
+    // GainPersistence flag — 0x02 = NonVolatileOnly (gains land in EEPROM
+    // only, applied at the next power-cycle). The PRO X V1 wire rejects
+    // 0x01 (host-proven), so 0x02 is the only working prefix here.
+    payload[0] = 0x02;
     for (i, gain) in gains.iter().enumerate() {
         payload[1 + i] = gain.to_le_bytes()[0]; // i8 is bit-identical to its two's complement
     }

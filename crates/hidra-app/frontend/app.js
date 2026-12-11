@@ -40,17 +40,91 @@ async function refresh() {
 
 // ---------------------------------------------------------------- banners
 
-function banner(text) {
+function banner(text, kind = "") {
   const el = document.createElement("div");
-  el.className = "banner";
+  el.className = kind ? `banner ${kind}` : "banner";
   el.textContent = text;
   $("banners").appendChild(el);
 }
 
+// A dismissible banner (the competing-manager conflict state, spec §5:
+// "dismissible orange banner at startup"). Returns the element so the caller
+// can re-render it (the dismissal is per-run — a re-render after a state
+// change brings it back, which is honest: the manager may still be running).
+function dismissibleBanner(text, kind = "warn") {
+  const el = document.createElement("div");
+  el.className = `banner dismissible ${kind}`;
+  const span = document.createElement("span");
+  span.textContent = text;
+  span.className = "banner-text";
+  const close = document.createElement("button");
+  close.type = "button";
+  close.className = "banner-close";
+  close.textContent = "×";
+  close.title = "Dismiss";
+  close.onclick = () => el.remove();
+  el.appendChild(span);
+  el.appendChild(close);
+  $("banners").appendChild(el);
+  return el;
+}
+
+// A copyable command block inside a banner (the missing-rights red banner:
+// "the exact command to copy" — spec §6). Click-to-copy through the clipboard
+// API with a textarea fallback (the webview may deny the async API).
+function commandBanner(text, command, kind = "err") {
+  const el = document.createElement("div");
+  el.className = `banner ${kind}`;
+  const span = document.createElement("span");
+  span.textContent = text;
+  el.appendChild(span);
+  if (command) {
+    const pre = document.createElement("code");
+    pre.className = "banner-command";
+    pre.textContent = command;
+    const copy = document.createElement("button");
+    copy.type = "button";
+    copy.textContent = "Copy";
+    copy.onclick = async () => {
+      try {
+        await navigator.clipboard.writeText(command);
+        copy.textContent = "Copied";
+      } catch {
+        // The async clipboard was denied: select the command so the user can
+        // copy it manually (nothing is silent).
+        const range = document.createRange();
+        range.selectNodeContents(pre);
+        const sel = window.getSelection();
+        sel.removeAllRanges();
+        sel.addRange(range);
+        copy.textContent = "Selected";
+      }
+    };
+    el.appendChild(pre);
+    el.appendChild(copy);
+  }
+  $("banners").appendChild(el);
+  return el;
+}
+
+// The render of the error/degradation banner set (ticket #22, spec §6 US
+// 56–59): missing rights → red banner + the exact command; conflicting
+// manager → dismissible orange banner; offline devices → banner (the tab's
+// own greyed state carries the badge); missing extension → the Profiles-tab
+// banner (rendered in the Profiles pane, not here).
 function renderBanners() {
   $("banners").replaceChildren();
+  if (!state.system.udev_rule) {
+    commandBanner(
+      "HIDra cannot reach the Logitech Devices without the udev rule — run the single sudo (then replug the Devices):",
+      state.system.udev_fix,
+      "err"
+    );
+  }
   for (const c of state.conflicts) {
-    banner(`Conflict: ${c.name} is running (${c.process}) — stop it to let HIDra own the devices.`);
+    dismissibleBanner(
+      `Conflict: ${c.name} is running (${c.process}) — stop it to let HIDra own the devices.`
+    );
   }
   for (const d of state.devices) {
     if (!d.online) {
@@ -66,7 +140,8 @@ function renderBanners() {
 
 // A failed push (or any edit error) surfaces as a non-intrusive toast: a
 // small message that fades after a few seconds (spec §6: nothing crashes,
-// nothing is silent — but no modal interrupts the user).
+// nothing is silent — but no modal interrupts the user). The `ok` kind is
+// the confirmation tint (the System tab's fix outcomes use it).
 function toast(text, kind = "err") {
   const el = document.createElement("div");
   el.className = `toast ${kind}`;
@@ -76,20 +151,29 @@ function toast(text, kind = "err") {
 }
 
 // An edit that failed: toast + refresh (the next change retries the push —
-// the Core records the failure in its write history either way).
+// the Core records the failure in its write history either way, and the
+// System tab's history table follows the next refresh).
 async function editOrToast(cmd, args) {
   try {
     await invoke(cmd, args);
     await refresh();
   } catch (e) {
     toast(String(e));
+    try {
+      await refresh();
+    } catch {
+      // The refresh itself failed (Core unreachable): the "Core unreachable"
+      // banner already carries that state — nothing is silent.
+    }
   }
 }
 
 // ---------------------------------------------------------------- tabs
 
-// Tab switching (the pane show/hide the CSS drives via [hidden]).
-const TABS = ["profiles", "g502x", "g915", "prox"];
+// Tab switching (the pane show/hide the CSS drives via [hidden]). The System
+// tab (ticket #22) is the permanent checklist; the wizard is the first-launch
+// face of the same steps.
+const TABS = ["profiles", "g502x", "g915", "prox", "system"];
 function showTab(name) {
   for (const tab of TABS) {
     $(`tab-${tab}`).classList.toggle("active", tab === name);
@@ -101,6 +185,7 @@ $("tab-profiles").onclick = () => showTab("profiles");
 $("tab-g502x").onclick = () => showTab("g502x");
 $("tab-g915").onclick = () => showTab("g915");
 $("tab-prox").onclick = () => showTab("prox");
+$("tab-system").onclick = () => showTab("system");
 
 // ---------------------------------------------------------------- profiles
 
@@ -907,6 +992,381 @@ function renderProXSidetone(p, disabled) {
   $("prox-sidetone-value").textContent = `${p.sidetone}`;
 }
 
+// The System tab + wizard's checklist actions (ticket #22): every fix the
+// System tab's buttons run is one D-Bus call the Core executes (the wizard
+// drives the SAME commands — one implementation, two faces). The udev fix
+// is a user-run sudo (the Core is rootless, ADR-0006): the call returns the
+// exact command, which the toast surfaces to copy.
+async function systemFix(cmd, args = {}) {
+  try {
+    const outcome = await invoke(cmd, args);
+    toast(`${outcome.status}: ${outcome.message}`, "ok");
+    await refresh();
+    return outcome;
+  } catch (e) {
+    toast(String(e));
+    return null;
+  }
+}
+
+// ---------------------------------------------------------------- System tab
+
+// The checklist row shape: [label, ok, fixText, fixAction]. `fixAction` is
+// null when the state is ✅ (no fix needed) or when the fix is a command the
+// user runs (the udev sudo — the banner carries it; the row shows the
+// command instead of a button).
+function renderSystem() {
+  const s = state.system;
+  const list = $("system-checklist");
+  list.replaceChildren();
+
+  const rows = [
+    {
+      label: "udev rule",
+      ok: s.udev_rule,
+      detail: s.udev_rule
+        ? "/etc/udev/rules.d/70-hidra.rules installed"
+        : "rootless access needs the single sudo",
+      fix: s.udev_rule ? null : { text: "Show the command", run: null },
+    },
+    {
+      label: "GNOME extension",
+      ok: s.extension_installed && s.extension_reachable,
+      detail: !s.extension_installed
+        ? `not installed (bundled v${s.extension_version})`
+        : s.extension_reachable
+          ? `v${s.extension_version} — per-app switching is live`
+          : `v${s.extension_version} installed — not reachable in the running Shell (one-time Shell restart)`,
+      fix:
+        s.extension_installed && s.extension_reachable
+          ? null
+          : { text: "Install", run: () => systemFix("fix_extension") },
+    },
+    {
+      label: "linger",
+      ok: s.linger,
+      detail: s.linger
+        ? "enabled — the Core survives logoff"
+        : "disabled — the Core stops at logoff",
+      fix: s.linger
+        ? { text: "Disable", run: () => systemFix("set_linger", { enable: false }) }
+        : { text: "Enable", run: () => systemFix("set_linger", { enable: true }) },
+    },
+    {
+      label: "conflict",
+      ok: !s.conflict,
+      detail: s.conflict
+        ? "a competing HID++ manager is running — stop it to let HIDra own the devices"
+        : "no competing manager running",
+      fix: null, // the remedy is stopping the other manager (not a HIDra action)
+    },
+  ];
+
+  for (const row of rows) {
+    const li = document.createElement("li");
+    const badge = document.createElement("span");
+    badge.className = row.ok ? "check ok" : "check warn";
+    badge.textContent = row.ok ? "✅" : "⚠️";
+    li.appendChild(badge);
+    const name = document.createElement("strong");
+    name.textContent = row.label;
+    li.appendChild(name);
+    const detail = document.createElement("span");
+    detail.className = "hint";
+    detail.textContent = row.detail;
+    li.appendChild(detail);
+    if (row.fix) {
+      if (row.fix.run) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.textContent = row.fix.text;
+        btn.onclick = row.fix.run;
+        li.appendChild(btn);
+      } else {
+        // The udev fix: the exact command to copy (the red banner carries
+        // it too — this is the System tab's repeatable face).
+        const code = document.createElement("code");
+        code.className = "banner-command";
+        code.textContent = s.udev_fix;
+        li.appendChild(code);
+      }
+    }
+    list.appendChild(li);
+  }
+
+  renderHistory();
+  renderSystemDevices();
+}
+
+// The write history (ticket #22): device, feature, result, time — newest
+// first (the last attempt is the one the user cares about).
+function renderHistory() {
+  const tbody = $("history-table").querySelector("tbody");
+  tbody.replaceChildren();
+  const entries = [...state.write_history].reverse().slice(0, 50);
+  if (entries.length === 0) {
+    const tr = document.createElement("tr");
+    const td = document.createElement("td");
+    td.colSpan = 4;
+    td.className = "hint";
+    td.textContent = "No writes yet — the history fills as Profiles activate and edits push.";
+    tr.appendChild(td);
+    tbody.appendChild(tr);
+    return;
+  }
+  for (const e of entries) {
+    const tr = document.createElement("tr");
+    const time = document.createElement("td");
+    time.textContent = new Date(e.at_ms).toLocaleTimeString();
+    tr.appendChild(time);
+    const kind = document.createElement("td");
+    kind.textContent = `${e.kind}${e.serial ? ` (${e.serial})` : ""}`;
+    tr.appendChild(kind);
+    const feature = document.createElement("td");
+    feature.textContent = `0x${e.feature.toString(16).padStart(4, "0").toUpperCase()}`;
+    tr.appendChild(feature);
+    const result = document.createElement("td");
+    result.textContent = e.result;
+    if (e.result !== "ok") result.className = "result-failed";
+    tr.appendChild(result);
+    tbody.appendChild(tr);
+  }
+}
+
+// The device info (ticket #22): serial, firmware, live Channel, receiver —
+// the facts the System tab shows per Device (the detection report's shape).
+function renderSystemDevices() {
+  const list = $("system-devices");
+  list.replaceChildren();
+  if (state.devices.length === 0) {
+    const li = document.createElement("li");
+    li.className = "hint";
+    li.textContent = "No Devices present (or none seen yet — the Core scans every 30 s).";
+    list.appendChild(li);
+    return;
+  }
+  for (const d of state.devices) {
+    const li = document.createElement("li");
+    const kind = document.createElement("strong");
+    kind.textContent = d.kind;
+    li.appendChild(kind);
+    const info = document.createElement("span");
+    info.className = "hint";
+    info.textContent = [
+      d.serial ? `serial ${d.serial}` : "serial unknown",
+      d.firmware ? `firmware ${d.firmware}` : "firmware unknown",
+      d.channel ? `Channel ${d.channel}` : null,
+      d.receiver ? `receiver ${d.receiver}` : null,
+      d.online ? (d.battery ? `battery ${d.battery}` : "battery unknown") : "offline",
+    ]
+      .filter(Boolean)
+      .join(" · ");
+    li.appendChild(info);
+    list.appendChild(li);
+  }
+}
+
+// ---------------------------------------------------------------- wizard
+
+// The onboarding wizard (ticket #22, first launch only, ~1 min): 4 steps —
+// (1) device detection, (2) udev rule (the single sudo), (3) GNOME extension
+// auto-install (warns: one-time Shell restart), (4) linger (default on,
+// checkable off). Every step is repeatable from the System tab — the wizard
+// is the first-launch face, not the only entry point.
+//
+// The wizard runs over the SAME Core D-Bus operations the System tab uses
+// (one implementation, two faces): every step's action is a `systemFix`
+// call; no status logic is duplicated here.
+const WIZARD_STEPS = ["detect", "udev", "extension", "linger"];
+let wizardStep = 0;
+let wizardLingerOn = true; // step 4's default-on checkbox (checkable off)
+
+function wizardFirstLaunch() {
+  // First launch = the checklist is not yet set up (the udev rule missing —
+  // the fresh-install case). Once set up, the wizard never re-appears; the
+  // System tab is the permanent entry point.
+  return !state.system.udev_rule;
+}
+
+function showWizard() {
+  wizardStep = 0;
+  wizardLingerOn = true;
+  $("wizard").hidden = false;
+  renderWizard();
+}
+
+function hideWizard() {
+  $("wizard").hidden = true;
+  // Remember the pass (the wizard is first-launch only): a completed /
+  // skipped wizard does not reappear this run.
+  localStorage.setItem("hidra-wizard-done", "1");
+}
+
+function renderWizard() {
+  const step = WIZARD_STEPS[wizardStep];
+  $("wizard-step").textContent = `Step ${wizardStep + 1} of ${WIZARD_STEPS.length}`;
+  $("wizard-back").disabled = wizardStep === 0;
+  $("wizard-next").textContent =
+    wizardStep === WIZARD_STEPS.length - 1 ? "Finish" : "Next";
+  const body = $("wizard-body");
+  body.replaceChildren();
+
+  if (step === "detect") {
+    $("wizard-title").textContent = "Devices detected";
+    const hint = document.createElement("p");
+    hint.className = "hint";
+    hint.textContent =
+      "HIDra manages these Logitech Devices (live Channel + battery read on each):";
+    body.appendChild(hint);
+    const ul = document.createElement("ul");
+    ul.className = "sysdevices";
+    if (state.devices.length === 0) {
+      const li = document.createElement("li");
+      li.className = "hint";
+      li.textContent =
+        "No Devices detected yet — plug them in (the Core scans every 30 s). You can continue; the System tab shows the state.";
+      ul.appendChild(li);
+    }
+    for (const d of state.devices) {
+      const li = document.createElement("li");
+      const kind = document.createElement("strong");
+      kind.textContent = d.kind;
+      li.appendChild(kind);
+      const info = document.createElement("span");
+      info.className = "hint";
+      info.textContent = [
+        d.serial ? `serial ${d.serial}` : "serial unknown",
+        d.online ? (d.battery ? `battery ${d.battery}` : "battery unknown") : "offline",
+      ]
+        .filter(Boolean)
+        .join(" · ");
+      li.appendChild(info);
+      ul.appendChild(li);
+    }
+    body.appendChild(ul);
+  } else if (step === "udev") {
+    $("wizard-title").textContent = "Install the udev rule (the single sudo)";
+    const hint = document.createElement("p");
+    hint.className = "hint";
+    hint.textContent = state.system.udev_rule
+      ? "The udev rule is already installed — nothing to do here."
+      : "HIDra needs read/write access to the Logitech Devices. This is the ONE sudo of the whole setup (rootless afterwards — no groups, no setuid):";
+    body.appendChild(hint);
+    if (!state.system.udev_rule) {
+      const pre = document.createElement("code");
+      pre.className = "banner-command";
+      pre.textContent = state.system.udev_fix;
+      body.appendChild(pre);
+      const copy = document.createElement("button");
+      copy.type = "button";
+      copy.textContent = "Copy";
+      copy.onclick = async () => {
+        try {
+          await navigator.clipboard.writeText(state.system.udev_fix);
+          copy.textContent = "Copied";
+        } catch {
+          const range = document.createRange();
+          range.selectNodeContents(pre);
+          const sel = window.getSelection();
+          sel.removeAllRanges();
+          sel.addRange(range);
+          copy.textContent = "Selected";
+        }
+      };
+      body.appendChild(copy);
+      const run = document.createElement("button");
+      run.type = "button";
+      run.textContent = "I ran it — check again";
+      run.onclick = async () => {
+        // Re-probe through the same D-Bus call the System tab uses.
+        await refresh();
+        if (state.system.udev_rule) {
+          toast("udev rule installed — Devices need a replug to get their ACLs", "ok");
+          renderWizard();
+        } else {
+          toast("The rule is not installed yet — run the command above, then continue.");
+        }
+      };
+      body.appendChild(run);
+    }
+  } else if (step === "extension") {
+    $("wizard-title").textContent = "GNOME extension (per-app switching)";
+    const hint = document.createElement("p");
+    hint.className = "hint";
+    hint.textContent = state.system.extension_installed
+      ? state.system.extension_reachable
+        ? "The extension is installed and live — per-app switching works."
+        : "The extension is installed but not reachable in the running Shell. Re-install to re-enable it — a ONE-TIME Shell restart (log out / log in) is required afterwards."
+      : "Per-app switching (profiles follow the focused app) needs the bundled GNOME extension. Installing it is one click; a fresh install needs a ONE-TIME Shell restart (log out / log in on Wayland) before it loads.";
+    body.appendChild(hint);
+    const install = document.createElement("button");
+    install.type = "button";
+    install.textContent = state.system.extension_installed
+      ? "Re-install the extension"
+      : "Install the extension";
+    install.onclick = async () => {
+      const outcome = await systemFix("fix_extension");
+      if (outcome && outcome.status === "installed") {
+        // The one-time Shell restart warning (spec §7) — surfaced here and
+        // in the System tab's badge detail.
+        toast("Extension installed — a ONE-TIME GNOME Shell restart is required (log out / log in).", "ok");
+      }
+      renderWizard();
+    };
+    body.appendChild(install);
+  } else if (step === "linger") {
+    $("wizard-title").textContent = "Keep HIDra alive after logoff (linger)";
+    const hint = document.createElement("p");
+    hint.className = "hint";
+    hint.textContent =
+      "Linger lets the Core keep running after you log out (and headless). It is ON by default — untick to leave it off (the System tab can toggle it later).";
+    body.appendChild(hint);
+    const label = document.createElement("label");
+    label.className = "row";
+    const box = document.createElement("input");
+    box.type = "checkbox";
+    box.checked = wizardLingerOn;
+    box.onchange = () => {
+      wizardLingerOn = box.checked;
+    };
+    const text = document.createElement("span");
+    text.textContent = "Enable linger (loginctl enable-linger)";
+    label.appendChild(box);
+    label.appendChild(text);
+    body.appendChild(label);
+    if (state.system.linger) {
+      const note = document.createElement("p");
+      note.className = "hint";
+      note.textContent = "Linger is already enabled for this user.";
+      body.appendChild(note);
+    }
+  }
+}
+
+$("wizard-next").onclick = async () => {
+  const step = WIZARD_STEPS[wizardStep];
+  if (step === "linger") {
+    // The last step: apply the linger choice (default on, checkable off)
+    // through the same D-Bus call the System tab uses.
+    if (wizardLingerOn !== state.system.linger) {
+      await systemFix("set_linger", { enable: wizardLingerOn });
+    }
+    hideWizard();
+    return;
+  }
+  wizardStep += 1;
+  renderWizard();
+};
+
+$("wizard-back").onclick = () => {
+  if (wizardStep > 0) {
+    wizardStep -= 1;
+    renderWizard();
+  }
+};
+
+$("wizard-skip").onclick = () => hideWizard();
+
 // ---------------------------------------------------------------- wiring
 
 function render() {
@@ -917,6 +1377,7 @@ function render() {
   renderG502X();
   renderG915();
   renderProX();
+  renderSystem();
 }
 
 $("btn-create").onclick = async () => {
@@ -973,6 +1434,12 @@ $("btn-add-macro").onclick = () => {
   }).catch((e) => toast(String(e)));
 };
 
-refresh();
+// Boot: the first snapshot, then the wizard if this is a first launch (the
+// checklist not yet set up) and the user has not dismissed it this run.
+refresh().then(() => {
+  if (wizardFirstLaunch() && !localStorage.getItem("hidra-wizard-done")) {
+    showWizard();
+  }
+});
 refreshSuggestions();
 setInterval(refreshSuggestions, 5000);

@@ -385,6 +385,71 @@ async fn set_prox_sidetone(client: tauri::State<'_, CoreClient>, level: u8) -> R
         .map_err(fmt_err("set_prox_sidetone"))
 }
 
+// ------------------------------------------------------- System tab + wizard
+
+// Ticket #22: the System tab's badges and the onboarding wizard's steps are
+// one-liners over the typed proxy — the Core owns the fixes (ADR-0006: the
+// udev install stays a user-run sudo, the extension install + the linger
+// toggle run from the Core). The wizard and the System tab drive the same
+// commands (one implementation, two faces).
+
+/// The System tab + wizard's read state: the udev rule / extension / linger /
+/// conflict badges, each with its exact fix command.
+#[tauri::command]
+async fn get_system_state(client: tauri::State<'_, CoreClient>) -> Result<hidra_ui::SystemState, String> {
+    let proxy = client.proxy().await.map_err(fmt_err("get_system_state"))?;
+    proxy
+        .get_system_state()
+        .await
+        .map_err(fmt_err("get_system_state"))
+}
+
+/// The write history (device, feature, result, time).
+#[tauri::command]
+async fn get_write_history(
+    client: tauri::State<'_, CoreClient>,
+) -> Result<Vec<hidra_ui::WriteEntryInfo>, String> {
+    let proxy = client.proxy().await.map_err(fmt_err("get_write_history"))?;
+    proxy
+        .get_write_history()
+        .await
+        .map_err(fmt_err("get_write_history"))
+}
+
+/// Fix the udev rule: the Core is rootless (ADR-0006) — this returns the
+/// exact single-sudo command for the user to run (the UI shows it to copy).
+#[tauri::command]
+async fn fix_udev_rule(client: tauri::State<'_, CoreClient>) -> Result<hidra_ui::FixOutcome, String> {
+    let proxy = client.proxy().await.map_err(fmt_err("fix_udev_rule"))?;
+    proxy
+        .fix_udev_rule()
+        .await
+        .map_err(fmt_err("fix_udev_rule"))
+}
+
+/// Fix the extension: re-install the bundled artifact + best-effort enable
+/// it in the running Shell (a fresh install warns of the one-time Shell
+/// restart).
+#[tauri::command]
+async fn fix_extension(client: tauri::State<'_, CoreClient>) -> Result<hidra_ui::FixOutcome, String> {
+    let proxy = client.proxy().await.map_err(fmt_err("fix_extension"))?;
+    proxy
+        .fix_extension()
+        .await
+        .map_err(fmt_err("fix_extension"))
+}
+
+/// Set the user's linger state (the wizard's default-on step, checkable
+/// off): `loginctl enable-linger` / `disable-linger`.
+#[tauri::command]
+async fn set_linger(client: tauri::State<'_, CoreClient>, enable: bool) -> Result<hidra_ui::FixOutcome, String> {
+    let proxy = client.proxy().await.map_err(fmt_err("set_linger"))?;
+    proxy
+        .set_linger(enable)
+        .await
+        .map_err(fmt_err("set_linger"))
+}
+
 /// The tray's / the UI's Quit: the Core daemon exits cleanly.
 #[tauri::command]
 async fn quit(client: tauri::State<'_, CoreClient>) -> Result<(), String> {
@@ -436,6 +501,11 @@ fn main() {
             clear_g915_key_mapping,
             set_prox_eq,
             set_prox_sidetone,
+            get_system_state,
+            get_write_history,
+            fix_udev_rule,
+            fix_extension,
+            set_linger,
             quit
         ])
         .run(tauri::generate_context!())

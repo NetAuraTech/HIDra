@@ -371,6 +371,9 @@ mod tests {
                 serial: "7C61EB01".into(),
                 online: true,
                 battery: "battery 0x1004: 5600".into(),
+                firmware: "MPM 27.00.B0016".into(),
+                channel: "/dev/hidraw5".into(),
+                receiver: "PowerPlay (c53a)".into(),
             }],
             conflicts: vec![ConflictInfo {
                 name: "Solaar".into(),
