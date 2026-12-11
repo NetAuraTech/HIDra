@@ -39,7 +39,10 @@ pass).
   adapter. **Do not reimplement HID++ framing here**; that crate is reused.
 - `crates/hidra-ext` — the GNOME extension's focus D-Bus contract.
 - `crates/hidra-ui` — the UI's D-Bus client proxy (pins the contract).
-- `packaging/` — the systemd unit and the udev rule.
+- `packaging/` — the systemd unit, the udev rule, the D-Bus activation file,
+  the `.deb` maintainer scripts (`debian/`), and the package validator
+  (`validate-deb.sh`). The `.deb` config lives in `crates/hidra-app/Cargo.toml`
+  (`[package.metadata.deb]`); build it with `cargo deb -p hidra-app`.
 
 ## Writing tests
 
@@ -93,16 +96,32 @@ HIDRA_CONFIG_ROOT=/tmp/hidra-scratch cargo run -p hidra-core -- client list-prof
 
 ## One-time system setup (real hardware, not CI)
 
-These are the rootless install steps (ADR-0006) — a single `sudo` for the udev
-rule, then linger. They do **not** run in CI.
+The packaged install path (ticket #23) is a single sudo — the `.deb` carries
+the udev rule, the systemd user unit, and the D-Bus activation file:
 
 ```sh
+cargo install cargo-deb --locked
+cargo deb -p hidra-app
+sudo dpkg -i target/debian/hidra_*.deb
+```
+
+The postinst enables + starts the Core's user unit for the installing user and
+reloads udev; the Core enables linger itself at first launch (ADR-0006). The
+onboarding wizard (first `hidra-app` launch) then walks the checklist: udev
+rule ✅ (the package installed it), extension (auto-installed by the Core),
+linger ✅, conflict detection.
+
+**Manual fallback** (no `.deb` — the same steps the package's scripts run):
+
+```sh
+# The single sudo — the udev rule:
 sudo install -Dm 0644 packaging/udev/70-hidra.rules /etc/udev/rules.d/
 sudo udevadm control --reload-rules
 sudo udevadm trigger
 
-install -Dm 0644 packaging/systemd/hidra-core.service \
-    "$HOME/.config/systemd/user/hidra-core.service"
+# The Core's user unit (system-wide path — the .deb's placement):
+sudo install -Dm 0644 packaging/systemd/hidra-core.service \
+    /usr/lib/systemd/user/hidra-core.service
 systemctl --user daemon-reload
 systemctl --user enable --now hidra-core
 loginctl enable-linger

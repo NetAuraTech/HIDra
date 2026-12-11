@@ -1475,6 +1475,7 @@ name = "hidra-app"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "hidra-core",
  "hidra-ui",
  "serde_json",
  "tauri",

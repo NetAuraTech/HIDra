@@ -1,0 +1,16 @@
+#!/bin/sh
+# postrm — HIDra .deb (ticket #23): after removal, make the udev rule's
+# removal effective immediately (dpkg deleted /etc/udev/rules.d/70-hidra.rules;
+# udev still holds the old rule set in memory until reloaded).
+#
+# User config is deliberately left in place (~/.config/hidra, the installed
+# GNOME extension) — see prerm. Linger is left as the user set it; the Core
+# enabled it, the user (or the System tab) can disable it.
+set -e
+
+if [ -x /sbin/udevadm ]; then
+    /sbin/udevadm control --reload-rules >/dev/null 2>&1 || true
+    /sbin/udevadm trigger >/dev/null 2>&1 || true
+fi
+
+#DEBHELPER#
