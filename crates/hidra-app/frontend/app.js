@@ -380,24 +380,184 @@ function renderDevices() {
   }
 }
 
+// ------------------------------------------------------ action / key catalog
+
+// The frontend's key/code reference table (ticket #47) — ONE place, the
+// display superset of the evdev code space the Mapping engine and the uinput
+// reinjection speak: the same `EV_KEY` codes `hidra-core`'s `parse_key`
+// accepts, and the wire format carries as decimal strings. The CLI parser
+// (`crates/hidra-core/src/config/parse.rs`, `parse_key`) stays the
+// wire-format authority with its small well-known-name set; this table is
+// the display layer — a dropdown entry's VALUE is the wire format (the
+// decimal evdev code, or the Macro id), the LABEL is what the user sees.
+// Keep the two from drifting: extend this catalog first, then the parser's
+// name set if the CLI should learn the same shortcut.
+//
+// v1 scope (ticket #47): the common set — mouse buttons, A–Z, 0–9, F1–F12,
+// the modifiers, and the navigation/symbol keys. No media keys, no
+// per-device availability filtering (the common set shows on every table).
+
+// Mouse buttons (evdev `BTN_*` codes): the G502 X's five standards plus the
+// DPI-shift button (BTN_TASK — the firmware button the Button-Spy learns on
+// the Devices that have one).
+const MOUSE_BUTTONS = [
+  { code: 272, label: "Left click" },
+  { code: 273, label: "Right click" },
+  { code: 274, label: "Middle click" },
+  { code: 275, label: "Back" },
+  { code: 276, label: "Forward" },
+  { code: 279, label: "DPI-shift" },
+];
+
+// Keyboard keys (evdev `KEY_*` codes), QWERTY layout — the common set.
+const KEY_CODES = [
+  // Letters.
+  { code: 16, label: "Q" },
+  { code: 17, label: "W" },
+  { code: 18, label: "E" },
+  { code: 19, label: "R" },
+  { code: 20, label: "T" },
+  { code: 21, label: "Y" },
+  { code: 22, label: "U" },
+  { code: 23, label: "I" },
+  { code: 24, label: "O" },
+  { code: 25, label: "P" },
+  { code: 30, label: "A" },
+  { code: 31, label: "S" },
+  { code: 32, label: "D" },
+  { code: 33, label: "F" },
+  { code: 34, label: "G" },
+  { code: 35, label: "H" },
+  { code: 36, label: "J" },
+  { code: 37, label: "K" },
+  { code: 38, label: "L" },
+  { code: 44, label: "Z" },
+  { code: 45, label: "X" },
+  { code: 46, label: "C" },
+  { code: 47, label: "V" },
+  { code: 48, label: "B" },
+  { code: 49, label: "N" },
+  { code: 50, label: "M" },
+  // Digits.
+  { code: 2, label: "1" },
+  { code: 3, label: "2" },
+  { code: 4, label: "3" },
+  { code: 5, label: "4" },
+  { code: 6, label: "5" },
+  { code: 7, label: "6" },
+  { code: 8, label: "7" },
+  { code: 9, label: "8" },
+  { code: 10, label: "9" },
+  { code: 11, label: "0" },
+  // Function keys.
+  { code: 59, label: "F1" },
+  { code: 60, label: "F2" },
+  { code: 61, label: "F3" },
+  { code: 62, label: "F4" },
+  { code: 63, label: "F5" },
+  { code: 64, label: "F6" },
+  { code: 65, label: "F7" },
+  { code: 66, label: "F8" },
+  { code: 67, label: "F9" },
+  { code: 68, label: "F10" },
+  { code: 87, label: "F11" },
+  { code: 88, label: "F12" },
+  // Modifiers (the left variants are the common bindings; the right ones
+  // are listed for completeness).
+  { code: 42, label: "Shift" },
+  { code: 54, label: "Right Shift" },
+  { code: 29, label: "Ctrl" },
+  { code: 97, label: "Right Ctrl" },
+  { code: 56, label: "Alt" },
+  { code: 100, label: "Right Alt" },
+  { code: 125, label: "Super" },
+  { code: 126, label: "Right Super" },
+  // Whitespace + navigation.
+  { code: 1, label: "Esc" },
+  { code: 15, label: "Tab" },
+  { code: 28, label: "Enter" },
+  { code: 57, label: "Space" },
+  { code: 14, label: "Backspace" },
+  { code: 58, label: "Caps Lock" },
+  { code: 110, label: "Insert" },
+  { code: 111, label: "Delete" },
+  { code: 102, label: "Home" },
+  { code: 107, label: "End" },
+  { code: 104, label: "Page Up" },
+  { code: 109, label: "Page Down" },
+  { code: 105, label: "Left" },
+  { code: 106, label: "Right" },
+  { code: 103, label: "Up" },
+  { code: 108, label: "Down" },
+  { code: 139, label: "Menu" },
+  // Symbols (the punctuation a remap commonly binds).
+  { code: 12, label: "-" },
+  { code: 13, label: "=" },
+  { code: 26, label: "[" },
+  { code: 27, label: "]" },
+  { code: 43, label: "\\" },
+  { code: 39, label: ";" },
+  { code: 40, label: "'" },
+  { code: 41, label: "`" },
+  { code: 51, label: "," },
+  { code: 52, label: "." },
+  { code: 53, label: "/" },
+];
+
+// The Action (kind) dropdown's entries: the wire-format kind + its label
+// (ticket #47: "Action" wording, human-readable options — the bare
+// "key" / "click" / "disable" words are gone).
+const ACTION_KINDS = [
+  ["key", "Key press"],
+  ["click", "Click"],
+  ["macro", "Macro"],
+  ["none", "Disable"],
+];
+
+// The dropdown option list for an action kind (the VALUE is the wire
+// format): mouse buttons for `click`, the key catalog for `key`, the active
+// Profile's Macros for `macro` (the snapshot's macro list — Macros belong to
+// the Profile, and every device's tables draw the same list).
+function argEntries(kind, macros) {
+  if (kind === "click") {
+    return MOUSE_BUTTONS.map((b) => ({ value: String(b.code), label: b.label }));
+  }
+  if (kind === "macro") {
+    // Sorted by id — the same order the Core's macro listing shows.
+    return [...macros]
+      .sort((a, b) => a.id.localeCompare(b.id))
+      .map((m) => ({ value: m.id, label: m.id }));
+  }
+  return KEY_CODES.map((k) => ({ value: String(k.code), label: k.label }));
+}
+
+// The human-readable label of an evdev code (the catalog first; a code
+// outside the common set keeps a numeric fallback — nothing renders blank).
+function evdevLabel(code) {
+  const hit =
+    MOUSE_BUTTONS.find((b) => b.code === code) ||
+    KEY_CODES.find((k) => k.code === code);
+  return hit ? hit.label : `Code ${code}`;
+}
+
 // ---------------------------------------------------------------- G502 X tab
 
 // The 5 known G502 X standard buttons (evdev codes) — the rows of the
 // standard-button table. The UI edits the table; capture-to-bind itself stays
 // with the `hidra capture` CLI (the daemon never runs a capture session).
+// The labels come from the mouse-button catalog (ticket #47: one source of
+// truth for code → label).
 //
 // `defaultAction` is the button's natural action when the user has not
 // overridden it: an unmapped button passes through (the capture engine's
-// `Pass`), so the dropdown defaults to the button's own click rather than
+// `Pass`), so the editor defaults to the button's own click rather than
 // "none" — "none" now means *disable* (the engine drops the event), an
 // explicit choice, not the resting state.
-const STANDARD_BUTTONS = [
-  { code: 272, label: "Left click", defaultAction: { kind: "click", arg: "272" } },
-  { code: 273, label: "Right click", defaultAction: { kind: "click", arg: "273" } },
-  { code: 274, label: "Middle click", defaultAction: { kind: "click", arg: "274" } },
-  { code: 275, label: "Back", defaultAction: { kind: "click", arg: "275" } },
-  { code: 276, label: "Forward", defaultAction: { kind: "click", arg: "276" } },
-];
+const STANDARD_BUTTONS = [272, 273, 274, 275, 276].map((code) => ({
+  code,
+  label: evdevLabel(code),
+  defaultAction: { kind: "click", arg: String(code) },
+}));
 
 // The DPI presets (spec §6: the slider + these one-tap presets).
 const DPI_PRESETS = [400, 800, 1600, 3200, 6400, 12800, 25600];
@@ -480,44 +640,110 @@ function renderHires(g, disabled) {
   box.onchange = () => editOrToast("set_hires_wheel", { on: box.checked });
 }
 
-// The action editor: a kind select (key / click / Macro / disable) + an arg
-// input. The same widget backs both remap tables (standard + firmware).
-// `defaultAction` is what the dropdown shows when the button has no explicit
+// The action editor: an Action (kind) select + a dropdown of the kind's
+// available entries — the G Hub experience (ticket #47). The same widget
+// backs every remap table (standard, firmware, G-keys, standard keys).
+// `defaultAction` is what the editor shows when the input has no explicit
 // mapping (the standard table passes each button's natural click; the
-// firmware table passes null — a firmware slot with no binding does nothing).
+// firmware table passes null — a firmware slot with no binding does
+// nothing, so its unbound slot defaults to `disable`).
+//
+// The dropdown entries' VALUES are the wire format (a decimal evdev code for
+// key/click, the Macro id for macro — the unchanged `MappingAction` model);
+// the LABELS are display-only (the evdev catalog above). The arg dropdown is
+// rebuilt when the Action changes, and an existing saved value outside the
+// common catalog (a code typed on the CLI, a Macro no longer in the
+// Profile) is kept as an extra option so the stored action round-trips
+// visibly instead of being silently replaced.
 function actionEditor(mapping, onSave, onClear, disabled, defaultAction) {
   const wrap = document.createElement("td");
   wrap.className = "action-cell";
   const kind = document.createElement("select");
   kind.className = "kind";
-  for (const [value, label] of [
-    ["key", "key"],
-    ["click", "click"],
-    ["macro", "Macro"],
-    ["none", "disable"],
-  ]) {
+  kind.title = "Action";
+  kind.setAttribute("aria-label", "Action");
+  for (const [value, label] of ACTION_KINDS) {
     const opt = document.createElement("option");
     opt.value = value;
     opt.textContent = label;
     kind.appendChild(opt);
   }
-  // No explicit mapping → the button's default action (or "none" when the
+  // No explicit mapping → the input's default action (or "none" when the
   // caller passed no default, e.g. an unbound firmware slot).
   const effective = mapping || defaultAction || { kind: "none", arg: "" };
   kind.value = effective.kind;
   kind.disabled = disabled;
-  const arg = document.createElement("input");
-  arg.type = "text";
-  arg.placeholder = effective.arg;
+
+  const arg = document.createElement("select");
+  arg.className = "arg";
+  arg.title = "Action argument";
+  arg.setAttribute("aria-label", "Action argument");
   arg.disabled = disabled || kind.value === "none";
+
+  // Fill the arg dropdown for `kind`, preserving `selected` when it is part
+  // of the catalog; a value outside the catalog (a CLI-typed code, a Macro
+  // no longer in the Profile) is appended as an extra entry, labelled
+  // accessibly, so the stored action stays visible and round-trips.
+  function fillArg(selected) {
+    const entries = argEntries(kind.value, state.g502.macros);
+    arg.replaceChildren();
+    if (kind.value === "none") return; // disabled anyway — no options
+    if (
+      kind.value === "macro" &&
+      entries.length === 0 &&
+      (selected === "" || selected == null)
+    ) {
+      // No Macro in the active Profile yet: an explanatory placeholder
+      // (disabled — the Set then lets the Core reject the empty id, so
+      // nothing is silent) instead of a blank dropdown. A saved value
+      // (a Macro no longer in the Profile) falls through to the extra
+      // entry below instead.
+      const opt = document.createElement("option");
+      opt.value = "";
+      opt.textContent = "No Macros yet — add one below";
+      opt.disabled = true;
+      arg.appendChild(opt);
+      return;
+    }
+    let found = false;
+    for (const e of entries) {
+      const opt = document.createElement("option");
+      opt.value = e.value;
+      opt.textContent = e.label;
+      if (!found && selected !== "" && e.value === selected) {
+        opt.selected = true;
+        found = true;
+      }
+      arg.appendChild(opt);
+    }
+    if (selected !== "" && !found) {
+      const opt = document.createElement("option");
+      opt.value = selected;
+      opt.textContent = argLabel(selected, kind.value);
+      opt.selected = true;
+      arg.appendChild(opt);
+    }
+  }
+
+  // The display label of a value the catalog does not know.
+  function argLabel(value, kindValue) {
+    if (kindValue === "macro") return `Macro ${value}`;
+    return evdevLabel(Number(value));
+  }
+
+  fillArg(effective.arg);
   kind.onchange = () => {
     arg.disabled = disabled || kind.value === "none";
+    // A fresh selection for the new kind (the old kind's value is
+    // meaningless across kinds; "none" leaves the dropdown empty).
+    fillArg("");
   };
+
   const save = document.createElement("button");
   save.type = "button";
   save.textContent = "Set";
   save.disabled = disabled;
-  save.onclick = () => onSave(kind.value, arg.value.trim());
+  save.onclick = () => onSave(kind.value, arg.value);
   const clear = document.createElement("button");
   clear.type = "button";
   clear.className = "danger";
@@ -539,7 +765,9 @@ function renderStandardTable(g, disabled) {
     const mapping = g.standard.find((m) => m.input === btn.code) || null;
     const tr = document.createElement("tr");
     const label = document.createElement("td");
-    label.textContent = `${btn.label} (${btn.code})`;
+    // The button's human-readable name (the catalog's label — no raw code,
+    // ticket #47).
+    label.textContent = btn.label;
     tr.appendChild(label);
     tr.appendChild(
       actionEditor(
@@ -837,7 +1065,9 @@ function renderG915KeyTable(g, disabled) {
   for (const mapping of g.keys) {
     const tr = document.createElement("tr");
     const label = document.createElement("td");
-    label.textContent = `Key ${mapping.input}`;
+    // The captured key's human-readable name (the evdev catalog — no raw
+    // code, ticket #47).
+    label.textContent = evdevLabel(mapping.input);
     tr.appendChild(label);
     tr.appendChild(
       actionEditor(
