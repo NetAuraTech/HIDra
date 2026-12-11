@@ -478,6 +478,12 @@ section[hidden] {
   justify-content: center;
   z-index: 20;
 }
+/* The `hidden` attribute must win over `display: flex` — without this the
+   wizard never hides (hideWizard sets .hidden = true, which the flex display
+   would otherwise override). */
+.wizard-overlay[hidden] {
+  display: none;
+}
 .wizard {
   background: var(--bg);
   border-radius: 10px;
