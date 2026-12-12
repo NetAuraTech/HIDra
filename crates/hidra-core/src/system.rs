@@ -134,28 +134,43 @@ pub struct FixOutcome {
 
 /// The shared, injected checklist state (the daemon holds it; the D-Bus
 /// interface and the fixes read it). The host facts (the udev rule, the
-/// linger marker) are probed live from the filesystem — never a stale mirror.
-#[derive(Debug, Default)]
+/// linger marker) are **injected facts** (ticket #24 / T13): the two bools are
+/// probed live from the filesystem at construction (the production path) and
+/// the tests inject them through the setters, so the host's own linger / udev
+/// state never decides a test's outcome — the same seam reasoning as the
+/// [`ProcessList`] / [`CommandRunner`] seams.
 pub struct Checklist {
     /// The current user whose linger state is read / fixed (`loginctl`'s
     /// argument).
     user: String,
     /// Where the bundled extension artifact is checked / installed.
     ext_target: PathBuf,
+    /// The udev rule's on-disk presence (injected fact — see the struct docs).
+    udev_rule: bool,
+    /// The linger state of `user` (injected fact — see the struct docs).
+    linger: bool,
 }
 
 impl Checklist {
     /// A fresh checklist over the production seams: the user is `$USER`
     /// (or `"root"`), the extension target is the user's GNOME Shell
-    /// extensions dir, and both host facts start `false` until refreshed.
+    /// extensions dir, and the host facts are probed live from the filesystem
+    /// (the production path). The tests build over [`Self::with_udev_rule`] /
+    /// [`Self::with_linger`] instead.
     #[must_use]
     pub fn new() -> Self {
         let user = std::env::var("USER")
             .or_else(|_| std::env::var("LOGNAME"))
             .unwrap_or_else(|_| "root".to_string());
+        let udev_rule = std::path::Path::new(UDEV_RULE_DIR)
+            .join(UDEV_RULE_NAME)
+            .exists();
+        let linger = std::path::Path::new(LINGER_DIR).join(&user).exists();
         Self {
             user,
             ext_target: hidra_ext::extension_dir(),
+            udev_rule,
+            linger,
         }
     }
 
@@ -173,19 +188,34 @@ impl Checklist {
         self
     }
 
-    /// The udev rule's on-disk presence (a filesystem probe — never a stale
-    /// mirror).
+    /// Inject the udev rule's presence (ticket #24 / T13): the D-Bus + lib
+    /// tests wire an explicit value so the dev host's installed rule never
+    /// decides a test's outcome. The daemon leaves the live probe.
     #[must_use]
-    pub fn udev_rule_installed(&self) -> bool {
-        std::path::Path::new(UDEV_RULE_DIR)
-            .join(UDEV_RULE_NAME)
-            .exists()
+    pub fn with_udev_rule(mut self, installed: bool) -> Self {
+        self.udev_rule = installed;
+        self
     }
 
-    /// The linger state of `self.user` (the logind marker's presence).
+    /// Inject the linger state (ticket #24 / T13): the D-Bus + lib tests wire
+    /// an explicit value so the dev host's enabled linger never decides a
+    /// test's outcome. The daemon leaves the live probe.
+    #[must_use]
+    pub fn with_linger(mut self, enabled: bool) -> Self {
+        self.linger = enabled;
+        self
+    }
+
+    /// The udev rule's on-disk presence (the injected fact).
+    #[must_use]
+    pub fn udev_rule_installed(&self) -> bool {
+        self.udev_rule
+    }
+
+    /// The linger state of `self.user` (the injected fact).
     #[must_use]
     pub fn linger_enabled(&self) -> bool {
-        std::path::Path::new(LINGER_DIR).join(&self.user).exists()
+        self.linger
     }
 
     /// The current user's name (the linger fix's argument).
@@ -309,6 +339,13 @@ impl Checklist {
     }
 }
 
+impl Default for Checklist {
+    /// The production checklist: the live filesystem probes (`Checklist::new`).
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// The shared checklist handle (the daemon holds it, the D-Bus API reads it;
 /// `Arc<Mutex<…>>` so both see the same state — the `PerAppState` pattern).
 pub type SharedChecklist = Arc<Mutex<Checklist>>;
@@ -371,9 +408,13 @@ mod tests {
     fn linger_fix_runs_loginctl_with_the_users_name() {
         // The seam contract: the fix runs `loginctl enable-linger <user>` and
         // reports what it did (the in-memory runner observes the call — no
-        // system state touched).
+        // system state touched). Linger is injected absent so the dev host's
+        // enabled linger never decides the outcome (ticket #24 / T13).
         let dir = tmp_dir("linger");
-        let checklist = Checklist::new().with_user("aymeric").with_ext_target(&dir);
+        let checklist = Checklist::new()
+            .with_user("aymeric")
+            .with_ext_target(&dir)
+            .with_linger(false);
         let mut runner = fakes::MemoryRunner::new();
         let outcome = checklist.fix_linger(&mut runner, true).unwrap();
         assert_eq!(outcome.status, "enabled");
@@ -390,9 +431,13 @@ mod tests {
     #[test]
     fn linger_fix_is_idempotent_when_the_state_matches() {
         // The marker is absent and the user asks to disable: "already" —
-        // loginctl is never run (the runner records nothing).
+        // loginctl is never run (the runner records nothing). Linger is
+        // injected absent so the dev host's state never decides the outcome.
         let dir = tmp_dir("linger-already");
-        let checklist = Checklist::new().with_user("aymeric").with_ext_target(&dir);
+        let checklist = Checklist::new()
+            .with_user("aymeric")
+            .with_ext_target(&dir)
+            .with_linger(false);
         let mut runner = fakes::MemoryRunner::new();
         let outcome = checklist.fix_linger(&mut runner, false).unwrap();
         assert_eq!(outcome.status, "already");
@@ -402,7 +447,10 @@ mod tests {
     #[test]
     fn linger_fix_reports_a_failing_loginctl() {
         let dir = tmp_dir("linger-fail");
-        let checklist = Checklist::new().with_user("aymeric").with_ext_target(&dir);
+        let checklist = Checklist::new()
+            .with_user("aymeric")
+            .with_ext_target(&dir)
+            .with_linger(false);
         let mut runner = fakes::MemoryRunner::new();
         runner.failing.push("loginctl".to_string());
         let err = checklist.fix_linger(&mut runner, true).unwrap_err();
@@ -411,28 +459,31 @@ mod tests {
 
     #[test]
     fn udev_fix_offers_the_exact_single_sudo_commands() {
-        // The udev rule is absent (the probe reads the real path — a test
-        // box will not have HIDra's rule): the fix offers the exact commands
+        // The udev rule is injected absent (the dev host may already have it
+        // installed — ticket #24 / T13): the fix offers the exact commands
         // from ADR-0006 and records the intent in the global config.
         let root = tmp_dir("udev");
         std::fs::create_dir_all(&root).unwrap();
         let store = ConfigStore::open(&root);
-        let checklist = Checklist::new();
-        if !checklist.udev_rule_installed() {
-            let outcome = checklist.fix_udev(&store).unwrap();
-            assert_eq!(outcome.status, "command");
-            assert!(outcome.message.contains("sudo install"));
-            assert!(outcome.message.contains("udevadm control --reload-rules"));
-            // The intent is recorded (best-effort) in the global config.
-            let global = store.load_global().unwrap();
-            assert!(global.udev_rule);
-        }
+        let checklist = Checklist::new().with_udev_rule(false);
+        let outcome = checklist.fix_udev(&store).unwrap();
+        assert_eq!(outcome.status, "command");
+        assert!(outcome.message.contains("sudo install"));
+        assert!(outcome.message.contains("udevadm control --reload-rules"));
+        // The intent is recorded (best-effort) in the global config.
+        let global = store.load_global().unwrap();
+        assert!(global.udev_rule);
         let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn the_state_carries_the_exact_fix_commands() {
-        let checklist = Checklist::new().with_user("aymeric");
+        // Both host facts are injected (ticket #24 / T13) so the dev host's
+        // own linger / udev state never decides the assertions.
+        let checklist = Checklist::new()
+            .with_user("aymeric")
+            .with_udev_rule(false)
+            .with_linger(false);
         let state = checklist.state(false, false, false);
         assert_eq!(state.linger_fix, "loginctl enable-linger aymeric");
         if !state.udev_rule {

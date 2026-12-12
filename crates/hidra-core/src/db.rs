@@ -326,6 +326,13 @@ pub struct CoreApi {
     /// shells out to `loginctl`; the tests inject the in-memory fake (the
     /// single test seam — observe external behavior only).
     runner: Arc<Mutex<Box<dyn crate::system::CommandRunner>>>,
+    /// The competing-manager process table (ticket #24 / T13): the production
+    /// backend scans `/proc`; the D-Bus integration test injects an empty
+    /// in-memory list so the conflict badge (and the smoke suite's
+    /// `!state.conflict` assertion) is host-independent — a competing manager
+    /// running on the dev host must not fail the suite. The single test seam
+    /// for the conflict surface (observe external behavior only).
+    process_list: Arc<Mutex<Box<dyn crate::detection::managers::ProcessList>>>,
     /// Set when the tray's "Quit" fires: the daemon exits cleanly (the
     /// signal's `Quit` method is the only way to stop the Core from the UI).
     quit: Arc<std::sync::atomic::AtomicBool>,
@@ -406,9 +413,13 @@ impl CoreApi {
 
     /// The competing HID++ managers currently running (spec §5: the UI shows
     /// a dismissible conflict banner). A `/proc` scan — no root, no hardware.
+    /// The process table is the injected [`ProcessList`](crate::detection::managers::ProcessList)
+    /// seam (ticket #24 / T13) so the D-Bus integration test can wire an empty
+    /// list and stay host-independent.
     pub async fn get_conflicts(&self) -> Result<Vec<ConflictInfo>, CoreError> {
-        use crate::detection::managers::{ProcList, active_managers};
-        Ok(active_managers(&mut ProcList)
+        use crate::detection::managers::active_managers;
+        let mut processes = self.process_list.lock().unwrap();
+        Ok(active_managers(processes.as_mut())
             .into_iter()
             .map(|m| ConflictInfo {
                 name: m.name.to_string(),
@@ -1075,6 +1086,9 @@ impl CoreApi {
             runtime: None,
             checklist: Arc::new(Mutex::new(crate::system::Checklist::new())),
             runner: Arc::new(Mutex::new(Box::new(crate::system::ShellRunner))),
+            process_list: Arc::new(Mutex::new(Box::new(
+                crate::detection::managers::ProcList,
+            ))),
             quit: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             real_transport: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             connection: Mutex::new(None),
@@ -1090,6 +1104,30 @@ impl CoreApi {
     #[must_use]
     pub fn with_runtime(mut self, runtime: Arc<Mutex<ProfileRuntime>>) -> Self {
         self.runtime = Some(runtime);
+        self
+    }
+
+    /// Inject the competing-manager process table (ticket #24 / T13): the
+    /// D-Bus integration test wires an empty in-memory list so the conflict
+    /// badge is host-independent (a competing manager running on the dev host
+    /// must not fail the smoke suite). The daemon leaves the production
+    /// `/proc` scan.
+    #[must_use]
+    pub fn with_process_list(
+        mut self,
+        process_list: Arc<Mutex<Box<dyn crate::detection::managers::ProcessList>>>,
+    ) -> Self {
+        self.process_list = process_list;
+        self
+    }
+
+    /// Inject the System-tab checklist (ticket #24 / T13): the D-Bus + lib
+    /// tests wire one whose host facts (udev rule / linger) are injected, so
+    /// the dev host's own state never decides the smoke suite's outcome. The
+    /// daemon leaves the production probe (`Checklist::new()`).
+    #[must_use]
+    pub fn with_checklist(mut self, checklist: Arc<Mutex<crate::system::Checklist>>) -> Self {
+        self.checklist = checklist;
         self
     }
 
@@ -1140,6 +1178,7 @@ impl CoreApi {
             runtime: self.runtime.clone(),
             checklist: Arc::clone(&self.checklist),
             runner: Arc::clone(&self.runner),
+            process_list: Arc::clone(&self.process_list),
             quit: Arc::clone(&self.quit),
             real_transport: Arc::clone(&self.real_transport),
             connection: Mutex::new(self.connection.lock().unwrap().clone()),
@@ -2069,13 +2108,25 @@ mod tests {
         // fakes (the single test seam): one successful push + one offline
         // failure land in the history (device, feature, result, time); the
         // checklist state carries the exact fix commands; the conflict badge
-        // follows the process table (no manager on this box → false).
+        // follows the process table (no manager on this box → false). The
+        // checklist's host facts + the process table are injected too
+        // (ticket #24 / T13) so the dev host's own linger / udev / manager
+        // state never decides the outcome.
         let root = tmp_root("systemstate");
         let runtime = Arc::new(Mutex::new(crate::profiles::ActivationRuntime::new(
             &root,
             vec![Box::new(crate::device::FakeDevice::g502x())],
         )));
-        let api = CoreApi::new(&root).with_runtime(Arc::clone(&runtime));
+        let api = CoreApi::new(&root)
+            .with_runtime(Arc::clone(&runtime))
+            .with_process_list(Arc::new(Mutex::new(Box::new(
+                crate::detection::managers::fakes::MemoryProcessList::new(Vec::<String>::new()),
+            ))))
+            .with_checklist(Arc::new(Mutex::new(
+                crate::system::Checklist::new()
+                    .with_udev_rule(false)
+                    .with_linger(false),
+            )));
 
         // The read state degrades honestly: no Devices were ever pushed here
         // except through the runtime, so the history is empty until an edit
@@ -2149,9 +2200,13 @@ mod tests {
     async fn the_linger_fix_runs_through_the_injected_runner_seam() {
         // Ticket #22: `SetLinger` runs `loginctl enable-linger <user>`
         // through the injected `CommandRunner` (the recording fake observes
-        // the call — no system state touched; the single test seam).
+        // the call — no system state touched; the single test seam). The
+        // checklist's linger fact is injected absent (ticket #24 / T13) so the
+        // dev host's enabled linger never flips the outcome to "already".
         let root = tmp_root("linger-seam");
-        let api = CoreApi::new(&root);
+        let api = CoreApi::new(&root).with_checklist(Arc::new(Mutex::new(
+            crate::system::Checklist::new().with_linger(false),
+        )));
         let calls: Arc<Mutex<CallLog>> = Arc::new(Mutex::new(Vec::new()));
         {
             let mut runner = api.runner.lock().unwrap();
@@ -2160,26 +2215,18 @@ mod tests {
             });
         }
         let outcome = api.set_linger(true).await.unwrap();
-        // The marker is absent on the test box (→ the fix runs loginctl) or
-        // already enabled (→ "already", no call). Either way the outcome is
-        // honest and, when a change was needed, the seam saw the exact call.
-        assert!(
-            ["enabled", "already"].contains(&outcome.status.as_str()),
-            "unexpected outcome: {outcome:?}"
-        );
+        // Linger is injected absent → the fix runs loginctl (the seam saw the
+        // exact call).
+        assert_eq!(outcome.status, "enabled", "unexpected outcome: {outcome:?}");
         let calls = calls.lock().unwrap();
-        if outcome.status == "enabled" {
-            assert_eq!(
-                calls.len(),
-                1,
-                "exactly one loginctl call: {calls:?}"
-            );
-            assert_eq!(calls[0].0, "loginctl");
-            assert_eq!(calls[0].1[0], "enable-linger");
-            assert_eq!(calls[0].1[1], api_checklist_user(&api));
-        } else {
-            assert!(calls.is_empty(), "no call when already enabled");
-        }
+        assert_eq!(
+            calls.len(),
+            1,
+            "exactly one loginctl call: {calls:?}"
+        );
+        assert_eq!(calls[0].0, "loginctl");
+        assert_eq!(calls[0].1[0], "enable-linger");
+        assert_eq!(calls[0].1[1], api_checklist_user(&api));
         let _ = std::fs::remove_dir_all(&root);
     }
 
