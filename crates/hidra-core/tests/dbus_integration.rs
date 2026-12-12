@@ -530,7 +530,25 @@ async fn system_tab_state_and_write_history_round_trip_over_dbus() {
     let cfg_for_server = cfg_root.clone();
     let runtime_for_server = Arc::clone(&runtime);
     let server = tokio::spawn(async move {
-        let api = hidra_core::db::CoreApi::new(&cfg_for_server).with_runtime(runtime_for_server);
+        // The conflict badge reads the injected ProcessList seam and the
+        // checklist's host facts (udev rule / linger) are injected too
+        // (ticket #24 / T13): both the empty in-memory process list and the
+        // deterministic checklist keep this suite's `!state.conflict` /
+        // linger / udev assertions host-independent — a competing manager
+        // running on the dev host (Solaar/Piper) or an installed udev rule /
+        // enabled linger must not fail the smoke suite.
+        let api = hidra_core::db::CoreApi::new(&cfg_for_server)
+            .with_runtime(runtime_for_server)
+            .with_process_list(Arc::new(std::sync::Mutex::new(Box::new(
+                hidra_core::detection::managers::fakes::MemoryProcessList::new(
+                    Vec::<String>::new(),
+                ),
+            ))))
+            .with_checklist(Arc::new(std::sync::Mutex::new(
+                hidra_core::system::Checklist::new()
+                    .with_udev_rule(false)
+                    .with_linger(false),
+            )));
         let conn = hidra_core::db::serve(api, Some(&server_addr))
             .await
             .expect("serve claims the bus name");
