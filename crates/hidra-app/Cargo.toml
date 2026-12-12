@@ -1,0 +1,91 @@
+[package]
+name = "hidra-app"
+description = "HIDra UI — the Tauri shell binary (ticket #19): the Profiles tab + Binding editor over the hidra-ui D-Bus client seam, single-instance via D-Bus hand-off. A pure D-Bus client of the Core (ADR-0001): it never touches devices."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "hidra-app"
+path = "src/main.rs"
+
+[dependencies]
+hidra-ui = { path = "../hidra-ui" }
+tauri.workspace = true
+tauri-plugin-single-instance.workspace = true
+tokio.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+zbus.workspace = true
+
+[build-dependencies]
+tauri-build = { version = "2.8", features = [] }
+
+# ---------------------------------------------------------------------------
+# The `.deb` package (ticket #23) — built from THIS crate because it owns both
+# binaries' dependency graphs: `hidra-app` (the Tauri shell) and `hidra-core`
+# (a dev-dependency here, so `cargo deb` builds it into the same package).
+#
+# cargo-deb was chosen over cargo-dist: one target format (`.deb`), full
+# control of the asset placement + maintainer scripts, and no GitHub-release
+# machinery a single-format project does not need (r1-C §7 keeps the stack
+# minimal).
+#
+# Placement decisions (the single-sudo story, issue #23):
+# - binaries → /usr/bin (a system package; the systemd unit's ExecStart and
+#   the D-Bus activation file's Exec were updated to match — the old
+#   `~/.local/bin` dev-install path is superseded);
+# - the systemd user unit → /usr/lib/systemd/user (system-wide: every user can
+#   enable it; postinst enables + starts it for the installing user);
+# - the udev rule → /etc/udev/rules.d (the single sudo IS this package's
+#   install; postrm reloads udev so removal takes effect);
+# - the D-Bus activation file → /usr/share/dbus-1/services (session bus:
+#   `start_service_by_name(net.netauratech.hidra1.ui)` launches the UI);
+# - the GNOME extension artifact: NOT a separate file — `hidra-ext` embeds
+#   `metadata.json` + `extension.js` in the `hidra-core` binary, which
+#   auto-installs it into ~/.local/share/gnome-shell/extensions at first
+#   launch (ticket #18); bundling `hidra-core` bundles the extension.
+# ---------------------------------------------------------------------------
+[package.metadata.deb]
+name = "hidra"
+maintainer = "Lhomme Aymeric <aymeric@aymeric-fixe.lan>"
+copyright = "2026 NetAuraTech"
+extended-description = """\
+HIDra is a Linux port of Logitech G Hub: a headless Core daemon driving the \
+G915, G502 X Plus and PRO X Wireless over the HID++ protocol, plus host-side \
+input capture and per-app Profiles, with a Tauri UI launched on demand. \
+Rootless by design (ADR-0006): this package installs the single udev rule \
+granting the active-seat user access to the Logitech devices, the systemd \
+user unit that auto-starts the Core, and the D-Bus activation file the UI \
+launches through."""
+section = "utils"
+priority = "optional"
+# Runtime deps: sh (maintainer scripts) + the Tauri UI's GTK/WebKitGTK stack.
+# The Core itself is pure Rust (no C deps); dpkg-shlibdeps would add the glibc
+# versioned deps automatically.
+depends = "sh, libwebkit2gtk-4.1-0, libayatana-appindicator3-1"
+assets = [
+    # The two binaries (cargo-deb replaces the target/release/ prefix with the
+    # real target dir — keep it exactly so).
+    ["target/release/hidra-core", "usr/bin/hidra-core", "755"],
+    ["target/release/hidra-app", "usr/bin/hidra-app", "755"],
+    # The systemd user unit — single source: packaging/systemd/ (asset paths
+    # are relative to THIS crate's directory: ../../ = the workspace root).
+    ["../../packaging/systemd/hidra-core.service", "usr/lib/systemd/user/hidra-core.service", "644"],
+    # The udev rule — single source: packaging/udev/ (the single sudo).
+    ["../../packaging/udev/70-hidra.rules", "etc/udev/rules.d/70-hidra.rules", "644"],
+    # The UI's D-Bus activation file — single source: packaging/dbus/.
+    ["../../packaging/dbus/net.netauratech.hidra1.ui.service", "usr/share/dbus-1/services/net.netauratech.hidra1.ui.service", "644"],
+    # Documentation.
+    ["../../README.md", "usr/share/doc/hidra/README.md", "644"],
+]
+maintainer-scripts = "../../packaging/debian"
+
+# `hidra-core` is packaged by this crate's deb but is not a UI dependency —
+# a dev-dependency is the cargo-deb idiom to pull a second workspace binary
+# into the same package's build.
+[dev-dependencies]
+hidra-core = { path = "../hidra-core" }

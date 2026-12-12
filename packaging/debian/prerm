@@ -1,0 +1,22 @@
+#!/bin/sh
+# prerm — HIDra .deb (ticket #23): stop + disable the Core's systemd user unit
+# before the package files go away (an upgrade re-runs this, then postinst
+# re-enables — the unit must never point at a binary that is being removed).
+#
+# User config (~/.config/hidra, ~/.local/share/gnome-shell/extensions) is NOT
+# touched here or anywhere: uninstall removes the package's files, the user's
+# data survives (issue #23: "uninstall is clean, user config left in place").
+set -e
+
+user="${SUDO_USER:-}"
+if [ -z "$user" ] || [ "$user" = "root" ]; then
+    user=$(awk -F: '$3 >= 1000 && $3 < 65534 { print $1; exit }' /etc/passwd)
+fi
+
+if [ -n "$user" ] && [ "$user" != "root" ]; then
+    uid=$(id -u "$user")
+    export XDG_RUNTIME_DIR="/run/user/${uid}"
+    sudo -u "$user" systemctl --user disable --now hidra-core.service >/dev/null 2>&1 || true
+fi
+
+#DEBHELPER#

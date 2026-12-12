@@ -1,0 +1,534 @@
+:root {
+  color-scheme: light dark;
+  --fg: #1c1c1e;
+  --fg-dim: #6b6b70;
+  --bg: #ffffff;
+  --bg-alt: #f4f4f6;
+  --accent: #2f6feb;
+  --danger: #c0392b;
+  --warn-bg: #fdf3d7;
+  --warn-fg: #7a5b00;
+  font-family: system-ui, sans-serif;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --fg: #e8e8ea;
+    --fg-dim: #9a9aa0;
+    --bg: #1e1e22;
+    --bg-alt: #2a2a30;
+    --accent: #6b9bff;
+  }
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--fg);
+  font-size: 14px;
+}
+header {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0.75rem 1rem 0;
+}
+h1 {
+  font-size: 1.1rem;
+  margin: 0;
+}
+h2 {
+  font-size: 0.95rem;
+  margin: 0.75rem 0 0.25rem;
+}
+main {
+  padding: 0 1rem 1rem;
+}
+nav {
+  display: flex;
+  gap: 0.25rem;
+  padding: 0.5rem 1rem 0;
+  border-bottom: 1px solid var(--bg-alt);
+}
+.tab {
+  border: none;
+  background: none;
+  color: var(--fg-dim);
+  padding: 0.4rem 0.75rem;
+  cursor: pointer;
+  border-bottom: 2px solid transparent;
+}
+.tab.active {
+  color: var(--fg);
+  border-bottom-color: var(--accent);
+}
+.badge {
+  font-size: 0.75rem;
+  color: var(--fg-dim);
+  border: 1px solid var(--bg-alt);
+  border-radius: 999px;
+  padding: 0.1rem 0.6rem;
+}
+.badge.err {
+  color: var(--danger);
+  border-color: var(--danger);
+}
+.row {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+.row h2 {
+  flex: 1;
+}
+.hint {
+  color: var(--fg-dim);
+  font-size: 0.8rem;
+  margin: 0.25rem 0 0.5rem;
+}
+.banners {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  padding: 0.5rem 1rem 0;
+}
+.banner {
+  background: var(--warn-bg);
+  color: var(--warn-fg);
+  border-radius: 6px;
+  padding: 0.4rem 0.75rem;
+  font-size: 0.85rem;
+}
+.profiles,
+.devices {
+  list-style: none;
+  margin: 0.25rem 0 1rem;
+  padding: 0;
+}
+.profiles li {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.4rem 0.5rem;
+  border-radius: 6px;
+  cursor: pointer;
+}
+.profiles li.active {
+  background: color-mix(in srgb, var(--accent) 15%, transparent);
+  outline: 1px solid var(--accent);
+}
+.profiles li .name {
+  flex: 1;
+}
+.profiles li .tag {
+  font-size: 0.7rem;
+  color: var(--fg-dim);
+  border: 1px solid var(--bg-alt);
+  border-radius: 999px;
+  padding: 0 0.5rem;
+}
+.profiles li button {
+  font-size: 0.75rem;
+}
+button {
+  background: var(--bg-alt);
+  color: var(--fg);
+  border: 1px solid transparent;
+  border-radius: 6px;
+  padding: 0.25rem 0.6rem;
+  cursor: pointer;
+}
+button:hover {
+  border-color: var(--accent);
+}
+button.danger:hover {
+  border-color: var(--danger);
+  color: var(--danger);
+}
+input,
+select {
+  background: var(--bg-alt);
+  color: var(--fg);
+  border: 1px solid transparent;
+  border-radius: 6px;
+  padding: 0.3rem 0.5rem;
+  font: inherit;
+}
+input:focus,
+select:focus {
+  outline: 1px solid var(--accent);
+}
+#binding-input {
+  flex: 1;
+}
+.chips {
+  list-style: none;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  padding: 0;
+  margin: 0.25rem 0 0.5rem;
+}
+.chips li {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  background: var(--bg-alt);
+  border-radius: 999px;
+  padding: 0.15rem 0.3rem 0.15rem 0.7rem;
+  font-size: 0.85rem;
+}
+.chips li button {
+  padding: 0 0.35rem;
+  border-radius: 999px;
+  line-height: 1.2;
+}
+.devices li {
+  display: flex;
+  gap: 0.5rem;
+  align-items: center;
+  padding: 0.3rem 0.5rem;
+}
+.devices .battery {
+  color: var(--fg-dim);
+}
+.devices .offline {
+  color: var(--danger);
+  font-size: 0.8rem;
+}
+
+/* ---------------------------------------------------------------- G502 X tab */
+
+/* Pane show/hide: the active tab's pane is visible, the others [hidden]. */
+section[hidden] {
+  display: none;
+}
+
+/* Offline device: the whole tab greys out (the badge + hint carry the state;
+   the controls are also disabled by the JS — spec §6 degradation). */
+.greyed {
+  opacity: 0.55;
+  pointer-events: none;
+}
+
+/* Non-intrusive toasts (failed pushes / edit errors): bottom-right stack,
+   fading out after a few seconds (the JS removes them). */
+.toasts {
+  position: fixed;
+  right: 1rem;
+  bottom: 1rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  z-index: 10;
+}
+.toast {
+  background: var(--warn-bg);
+  color: var(--warn-fg);
+  border-radius: 6px;
+  padding: 0.4rem 0.75rem;
+  font-size: 0.85rem;
+  max-width: 22rem;
+  box-shadow: 0 2px 8px rgb(0 0 0 / 25%);
+}
+
+/* The remap tables (standard + firmware buttons). */
+.map-table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 0.25rem 0 0.75rem;
+  font-size: 0.85rem;
+}
+.map-table th {
+  text-align: left;
+  color: var(--fg-dim);
+  font-weight: 500;
+  padding: 0.2rem 0.4rem;
+  border-bottom: 1px solid var(--bg-alt);
+}
+.map-table td {
+  padding: 0.25rem 0.4rem;
+  border-bottom: 1px solid var(--bg-alt);
+  vertical-align: middle;
+}
+.map-table .action-cell {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+}
+.map-table .action-cell select,
+.map-table .action-cell input {
+  font-size: 0.8rem;
+  padding: 0.15rem 0.35rem;
+}
+/* The arg dropdown (ticket #47): the human-readable key/macro picker takes
+   the room the old free-text code input had. */
+.map-table .action-cell select.arg {
+  flex: 1;
+  min-width: 6rem;
+}
+.map-table .action-cell input {
+  flex: 1;
+  min-width: 4rem;
+}
+.map-table button {
+  font-size: 0.75rem;
+  padding: 0.1rem 0.45rem;
+}
+
+/* DPI presets: one-tap chips under the slider. */
+#dpi-presets .tag {
+  cursor: pointer;
+}
+#dpi-presets .preset-active {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+#dpi-slider {
+  width: 100%;
+  margin: 0.25rem 0 0.35rem;
+}
+
+/* The macro editor: one block per Macro (header + step list + add row). */
+.macro {
+  border: 1px solid var(--bg-alt);
+  border-radius: 6px;
+  padding: 0.5rem 0.6rem;
+  margin: 0.35rem 0 0.6rem;
+}
+.macro .row {
+  margin-bottom: 0.3rem;
+}
+.macro-steps {
+  list-style: none;
+  margin: 0.25rem 0;
+  padding: 0;
+}
+.macro-steps li {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  padding: 0.15rem 0;
+}
+.macro-steps li span {
+  flex: 1;
+}
+.macro-steps button {
+  font-size: 0.75rem;
+  padding: 0.05rem 0.4rem;
+}
+
+/* The on-board panel's list (read-only in v1). */
+.onboard {
+  list-style: none;
+  margin: 0.25rem 0 1rem;
+  padding: 0;
+}
+.onboard li {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.3rem 0.5rem;
+}
+.onboard li .name {
+  flex: 1;
+}
+.onboard li .tag {
+  font-size: 0.7rem;
+  color: var(--fg-dim);
+  border: 1px solid var(--bg-alt);
+  border-radius: 999px;
+  padding: 0 0.5rem;
+}
+
+/* ---------------------------------------------------------------- G915 / PRO X tabs */
+
+/* The EQ presets: one-tap chips under the band sliders (same chip rule as
+   the DPI presets). */
+#prox-eq-presets .tag {
+  cursor: pointer;
+}
+#prox-eq-presets .preset-active {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+
+/* The 10 EQ band sliders: one row per band (label + slider + dB value). */
+.eq-bands {
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+  margin: 0.25rem 0 0.35rem;
+}
+.eq-band {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+.eq-band label {
+  width: 4rem;
+  flex: none;
+  font-size: 0.8rem;
+  color: var(--fg-dim);
+}
+.eq-band input[type="range"] {
+  flex: 1;
+}
+.eq-band .eq-value {
+  width: 3.5rem;
+  flex: none;
+  text-align: right;
+  font-size: 0.8rem;
+  color: var(--fg-dim);
+}
+
+/* The device sliders (G915 brightness, PRO X sidetone): full width like the
+   DPI slider. */
+#g915-brightness-slider,
+#prox-sidetone-slider {
+  width: 100%;
+  margin: 0.25rem 0 0.35rem;
+}
+
+/* ---------------------------------------------------------------- System tab + wizard (ticket #22) */
+
+/* The banner kinds (ticket #22, spec §6 US 56–59): the missing-rights red
+   banner (err), the conflicting-manager orange banner (warn — the default
+   tint), the dismissible conflict banner (a × close button). */
+.banner.err {
+  background: color-mix(in srgb, var(--danger) 12%, var(--bg));
+  color: var(--danger);
+  border: 1px solid color-mix(in srgb, var(--danger) 40%, transparent);
+}
+.banner.dismissible {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+.banner.dismissible .banner-text {
+  flex: 1;
+}
+.banner-close {
+  padding: 0 0.4rem;
+  line-height: 1.2;
+  border-radius: 999px;
+}
+/* The exact command to copy (the red banner + the wizard's udev step). */
+.banner-command {
+  display: block;
+  margin: 0.3rem 0;
+  padding: 0.3rem 0.5rem;
+  background: var(--bg);
+  border: 1px solid var(--bg-alt);
+  border-radius: 6px;
+  font-family: ui-monospace, monospace;
+  font-size: 0.8rem;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+/* The System tab's checklist: one row per state (badge + name + detail +
+   fix button / command). */
+.checklist {
+  list-style: none;
+  margin: 0.25rem 0 1rem;
+  padding: 0;
+}
+.checklist li {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.4rem 0.5rem;
+  flex-wrap: wrap;
+}
+.checklist .check {
+  font-size: 0.9rem;
+}
+.checklist .hint {
+  flex: 1;
+  margin: 0;
+}
+.checklist .banner-command {
+  flex-basis: 100%;
+}
+
+/* The write history's failed-result row tint. */
+#history-table .result-failed {
+  color: var(--danger);
+}
+
+/* The System tab's device info list. */
+.sysdevices {
+  list-style: none;
+  margin: 0.25rem 0 1rem;
+  padding: 0;
+}
+.sysdevices li {
+  display: flex;
+  gap: 0.5rem;
+  align-items: baseline;
+  padding: 0.3rem 0.5rem;
+  flex-wrap: wrap;
+}
+.sysdevices .hint {
+  margin: 0;
+}
+
+/* The onboarding wizard (ticket #22): a modal overlay over the whole window
+   (first launch only — the System tab is the permanent entry point). */
+.wizard-overlay {
+  position: fixed;
+  inset: 0;
+  background: rgb(0 0 0 / 45%);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 20;
+}
+/* The `hidden` attribute must win over `display: flex` — without this the
+   wizard never hides (hideWizard sets .hidden = true, which the flex display
+   would otherwise override). */
+.wizard-overlay[hidden] {
+  display: none;
+}
+.wizard {
+  background: var(--bg);
+  border-radius: 10px;
+  padding: 1rem 1.25rem;
+  width: min(34rem, calc(100% - 2rem));
+  max-height: 85vh;
+  overflow-y: auto;
+  box-shadow: 0 8px 32px rgb(0 0 0 / 35%);
+}
+.wizard .row h2 {
+  flex: 1;
+}
+.wizard-nav {
+  margin-top: 0.75rem;
+  gap: 0.5rem;
+}
+.wizard-nav .spacer {
+  flex: 1;
+}
+.wizard #wizard-body {
+  margin: 0.5rem 0;
+}
+.wizard #wizard-body .sysdevices,
+.wizard #wizard-body .hint {
+  margin-left: 0;
+}
+.wizard button {
+  margin-top: 0.35rem;
+}
+
+/* The PRO X EQ note: the change applies at the next power-cycle (the
+   firmware's EEPROM-apply contract — no real-time apply path exists). */
+.eq-boot-note {
+  border-left: 3px solid var(--accent);
+  padding-left: 0.6rem;
+}
+
+/* The success-tinted toast (the System tab's fix outcomes). */
+.toast.ok {
+  background: color-mix(in srgb, var(--accent) 14%, var(--bg));
+  color: var(--fg);
+}

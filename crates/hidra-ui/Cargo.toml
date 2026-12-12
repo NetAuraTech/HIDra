@@ -1,0 +1,24 @@
+[package]
+name = "hidra-ui"
+description = "HIDra UI — the D-Bus client seam the Tauri UI builds on: the client-side proxies for the Core's API and the focus extension's API, the JSON view types the Tauri commands serialize, and the pure Profiles-tab logic (shared by the Tauri `hidra-app` binary). The UI is a pure D-Bus client of the Core (ADR-0001): it never touches devices."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lib]
+name = "hidra_ui"
+path = "src/lib.rs"
+
+[dependencies]
+zbus.workspace = true
+serde.workspace = true
+tokio.workspace = true
+# The focus extension's D-Bus contract (the client proxy binds to its
+# constants — no drift between the UI's reader and the artifact).
+hidra-ext = { path = "../hidra-ext" }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

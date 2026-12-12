@@ -1,0 +1,7 @@
+/target
+*.log
+.DS_Store
+# Reference clones (upstream projects studied during research — not part of
+# the HIDra deliverable; kept out of the tree).
+/OpenLogi/
+/Solaar/
